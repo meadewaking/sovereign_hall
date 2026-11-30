@@ -6,6 +6,7 @@ for, rank, or promote a policy against the realtime-valued simulated account.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -19,6 +20,15 @@ PERFORMANCE_FORMULA = (
     "score = realtime_simulation_total_assets / initial_capital - 1; "
     "offline backtest returns are diagnostic-only and cannot substitute"
 )
+
+_LATEST_SNAPSHOTS = """
+    SELECT s.total_assets, s.cash, s.positions_value, s.snapshot_date, s.created_at
+    FROM simulation_snapshots s
+    JOIN (
+        SELECT MAX(id) AS max_id FROM simulation_snapshots GROUP BY snapshot_date
+    ) latest ON latest.max_id = s.id
+    ORDER BY date(s.snapshot_date), s.id
+"""
 
 # Status dimensions introduced in PR1.1. Each dimension classifies one
 # independent question; the legacy ``health_status`` field is preserved for
@@ -376,10 +386,11 @@ async def collect_simulation_performance(
     *,
     window_start: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch a realtime account valuation and build authoritative metrics."""
+    """Value one consistent, read-only account snapshot with controlled quotes."""
     try:
-        from sovereign_hall.services.database import DatabaseService
+        import aiosqlite
         from sovereign_hall.services.investment_simulation import InvestmentSimulation
+        from sovereign_hall.services.market_data import MarketDataService
     except ModuleNotFoundError:
         # The explicitly named stdlib heuristic runner must remain runnable in
         # the system Python. An empty account is exactly valued from cash; a
@@ -390,130 +401,141 @@ async def collect_simulation_performance(
             window_start=window_start,
         )
 
-    db = DatabaseService(str(db_path))
+    market = MarketDataService()
     try:
-        await db._init_db()
-        simulation = InvestmentSimulation(db)
-        await simulation.initialize()
-        assets = await simulation.calculate_assets()
-        from sovereign_hall.services.portfolio_policy import review_position
+        simulation = InvestmentSimulation(quote_provider=market)
+        path = Path(db_path).resolve()
+        if not path.is_file():
+            return build_simulation_performance(
+                initial_capital=simulation.initial_capital,
+                assets={"valuation_complete": False}, trade_count=0, recorded_fees=0.0,
+                latest_trade_at=None, window_start=window_start,
+            )
+        async with aiosqlite.connect(path.as_uri() + "?mode=ro", uri=True) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("BEGIN")
+            return await _collect_account_snapshot(conn, simulation, market, window_start)
+    finally:
+        await market.close()
 
-        lifecycle_reviews: list[dict[str, Any]] = []
-        review_now = datetime.now()
-        for ticker, position in simulation.positions.items():
-            code = simulation._normalize_ticker(ticker)
-            quote = dict((assets.get("quote_details") or {}).get(code) or {})
-            price = quote.get("price")
-            source = str(quote.get("source") or "realtime_quote_unavailable")
-            fetched_at = str(quote.get("quoted_at") or "")
-            review = review_position(
-                ticker=code,
-                avg_cost=float(position.get("avg_cost") or 0.0),
-                opened_at=position.get("opened_at"),
-                price=float(price) if price is not None else None,
-                price_at=fetched_at,
-                price_source='verified_session_valuation' if quote.get('valuation_only') else source,
-                now=review_now,
-                max_price_age_days=simulation.max_trade_price_age_days,
-                stop_loss_pct=simulation.stop_loss_pct,
-                take_profit_pct=simulation.take_profit_pct,
-                max_holding_days=simulation.max_holding_days,
-            )
-            if quote.get('valuation_only') and review.action!='exit':
-                from dataclasses import replace
-                review=replace(review,action='market_closed',reason='休市期间按最近交易时报价估值；成交等待开市实时行情')
-            peak_raw = position.get("peak_price")
-            peak_price = (
-                max(float(peak_raw or price), float(price))
-                if price is not None
-                else (float(peak_raw) if peak_raw is not None else None)
-            )
-            peak_drawdown = (
-                float(price) / peak_price - 1.0
-                if price is not None and peak_price and peak_price > 0
-                else None
-            )
-            lifecycle_reviews.append(
-                {
-                    **review.as_dict(),
-                    "shares": int(position.get("shares") or 0),
-                    "avg_cost": float(position.get("avg_cost") or 0.0),
-                    "opened_at": position.get("opened_at"),
-                    "stop_loss_pct": simulation.stop_loss_pct,
-                    "stop_price": (
-                        float(position.get("avg_cost") or 0.0)
-                        * (1.0 + simulation.stop_loss_pct)
-                    ),
-                    "take_profit_pct": simulation.take_profit_pct,
-                    "take_profit_price": (
-                        float(position.get("avg_cost") or 0.0)
-                        * (1.0 + simulation.take_profit_pct)
-                    ),
-                    "max_holding_days": simulation.max_holding_days,
-                    "peak_price": peak_price,
-                    "peak_drawdown": peak_drawdown,
-                    "last_reviewed_at": position.get("last_reviewed_at"),
-                    "durable_review_status": position.get("review_status"),
-                    "durable_review_reason": position.get("review_reason"),
-                }
-            )
-        conn = db._connection
 
+async def _collect_account_snapshot(conn, simulation, market, window_start):
+    from sovereign_hall.services.portfolio_policy import review_position
+
+    async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cursor:
+        tables = {row[0] async for row in cursor}
+    account_tables_present = {"simulation_positions", "simulation_trades"} <= tables
+
+    if "simulation_positions" in tables:
+        async with conn.execute("SELECT * FROM simulation_positions ORDER BY ticker") as cursor:
+            simulation.positions = {row["ticker"]: dict(row) async for row in cursor}
+    trade_count, recorded_fees, latest_trade_at = 0, 0.0, None
+    trades_since = 0
+    if "simulation_trades" in tables:
         async with conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(fee), 0), MAX(traded_at) "
-            "FROM simulation_trades"
+            "SELECT COUNT(*), COALESCE(SUM(fee), 0), MAX(traded_at) FROM simulation_trades"
         ) as cursor:
-            trade_row = await cursor.fetchone()
+            trade_count, recorded_fees, latest_trade_at = await cursor.fetchone()
         if window_start:
             async with conn.execute(
-                "SELECT COUNT(*) FROM simulation_trades "
-                "WHERE datetime(traded_at) > datetime(?)",
+                "SELECT COUNT(*) FROM simulation_trades WHERE datetime(traded_at) > datetime(?)",
                 (window_start,),
             ) as cursor:
-                window_row = await cursor.fetchone()
-            trades_since = int(window_row[0] if window_row else 0)
-        else:
-            trades_since = 0
-        async with conn.execute(
-            """
-            SELECT s.total_assets, s.cash, s.positions_value,
-                   s.snapshot_date, s.created_at
-            FROM simulation_snapshots s
-            JOIN (
-                SELECT snapshot_date, MAX(id) AS max_id
-                FROM simulation_snapshots
-                GROUP BY snapshot_date
-            ) latest ON latest.max_id = s.id
-            ORDER BY date(s.snapshot_date), s.id
-            """
-        ) as cursor:
-            snapshot_rows = [dict(row) async for row in cursor]
+                trades_since = (await cursor.fetchone())[0]
+        if any(position.get("opened_at") is None for position in simulation.positions.values()):
+            async with conn.execute(
+                """SELECT replace(replace(ticker, '.SH', ''), '.SZ', '') AS code, MAX(traded_at)
+                   FROM simulation_trades WHERE direction='buy' GROUP BY code"""
+            ) as cursor:
+                bought_at = {row[0]: row[1] async for row in cursor}
+            for ticker, position in simulation.positions.items():
+                if position.get("opened_at") is None:
+                    position["opened_at"] = bought_at.get(simulation._normalize_ticker(ticker)) or position.get("updated_at")
+    cash_row = None
+    if "system_stats" in tables:
+        async with conn.execute("SELECT value FROM system_stats WHERE key='simulation_cash'") as cursor:
+            cash_row = await cursor.fetchone()
+    known_cash = cash_row is not None or (account_tables_present and not (simulation.positions or trade_count))
+    if cash_row is not None:
+        simulation.cash = float(cash_row[0])
+    elif not known_cash:
+        simulation.cash = 0.0
+    assets = await simulation.calculate_assets()
+    if not (account_tables_present and known_cash):
+        assets["valuation_complete"] = False
+        assets["deployment_gap"] = None
 
-        runtime = await classify_simulation_runtime(conn, assets, simulation._market_data_service(),
-            max_daily_trades=simulation.max_daily_trades, target_ratio=simulation.target_invested_ratio)
-        performance = build_simulation_performance(
-            initial_capital=simulation.initial_capital,
-            assets=assets,
-            trade_count=int(trade_row[0] if trade_row else 0),
-            recorded_fees=float(trade_row[1] if trade_row else 0.0),
-            latest_trade_at=trade_row[2] if trade_row else None,
-            snapshot_rows=snapshot_rows,
-            trades_since_window_start=trades_since,
-            window_start=window_start,
-            **runtime,
-            no_trade_failure_days=int(
-                simulation.config.get("no_trade_failure_days", 3) or 3
-            ),
-            minimum_healthy_invested_ratio=float(
-                simulation.config.get("minimum_healthy_invested_ratio", 0.80)
-                or 0.80
-            ),
+    lifecycle_reviews: list[dict[str, Any]] = []
+    review_now = datetime.now()
+    for ticker, position in simulation.positions.items():
+        code = simulation._normalize_ticker(ticker)
+        quote = (assets.get("quote_details") or {}).get(code) or {}
+        price = quote.get("price")
+        source = str(quote.get("source") or "realtime_quote_unavailable")
+        fetched_at = str(quote.get("quoted_at") or "")
+        avg_cost = float(position.get("avg_cost") or 0.0)
+        review = review_position(
+            ticker=code,
+            avg_cost=avg_cost,
+            opened_at=position.get("opened_at"),
+            price=float(price) if price is not None else None,
+            price_at=fetched_at,
+            price_source='verified_session_valuation' if quote.get('valuation_only') else source,
+            now=review_now,
+            max_price_age_days=simulation.max_trade_price_age_days,
+            stop_loss_pct=simulation.stop_loss_pct,
+            take_profit_pct=simulation.take_profit_pct,
+            max_holding_days=simulation.max_holding_days,
         )
-        performance["position_lifecycle_reviews"] = lifecycle_reviews
-        performance["quote_details"] = assets.get("quote_details") or {}
-        return performance
-    finally:
-        await db.close()
+        if quote.get("valuation_only") and review.action != "exit":
+            review = replace(review, action="market_closed", reason="休市期间按最近交易时报价估值；成交等待开市实时行情")
+        peak_raw = position.get("peak_price")
+        if peak_raw is None:
+            peak_raw = avg_cost
+        peak_price = max(float(peak_raw), float(price)) if price is not None else float(peak_raw)
+        peak_drawdown = float(price) / peak_price - 1.0 if price is not None and peak_price > 0 else None
+        lifecycle_reviews.append({
+            **review.as_dict(),
+            "shares": int(position.get("shares") or 0),
+            "avg_cost": avg_cost,
+            "opened_at": position.get("opened_at"),
+            "stop_loss_pct": simulation.stop_loss_pct,
+            "stop_price": avg_cost * (1.0 + simulation.stop_loss_pct),
+            "take_profit_pct": simulation.take_profit_pct,
+            "take_profit_price": avg_cost * (1.0 + simulation.take_profit_pct),
+            "max_holding_days": simulation.max_holding_days,
+            "peak_price": peak_price,
+            "peak_drawdown": peak_drawdown,
+            "last_reviewed_at": position.get("last_reviewed_at"),
+            "durable_review_status": position.get("review_status") or "pending_first_review",
+            "durable_review_reason": position.get("review_reason") or "等待逐仓生命周期复核",
+        })
+
+    snapshot_rows = []
+    if "simulation_snapshots" in tables:
+        async with conn.execute(_LATEST_SNAPSHOTS) as cursor:
+            snapshot_rows = [dict(row) async for row in cursor]
+    runtime = {}
+    if {"research_rounds", "execution_intents", "simulation_trades", "simulation_candidate_rejections",
+        "system_stats", "evaluation_runs"} <= tables:
+        runtime = await classify_simulation_runtime(conn, assets, market,
+            max_daily_trades=simulation.max_daily_trades, target_ratio=simulation.target_invested_ratio)
+    performance = build_simulation_performance(
+        initial_capital=simulation.initial_capital,
+        assets=assets,
+        trade_count=trade_count,
+        recorded_fees=recorded_fees,
+        latest_trade_at=latest_trade_at,
+        snapshot_rows=snapshot_rows,
+        trades_since_window_start=trades_since,
+        window_start=window_start,
+        **runtime,
+        no_trade_failure_days=int(simulation.config.get("no_trade_failure_days", 3) or 3),
+        minimum_healthy_invested_ratio=float(simulation.config.get("minimum_healthy_invested_ratio", 0.80) or 0.80),
+    )
+    performance["position_lifecycle_reviews"] = lifecycle_reviews
+    performance["quote_details"] = assets.get("quote_details") or {}
+    return performance
 
 
 def _collect_simulation_performance_sqlite_fallback(
@@ -522,9 +544,16 @@ def _collect_simulation_performance_sqlite_fallback(
     window_start: str | None = None,
 ) -> dict[str, Any]:
     """Dependency-free, no-price-fallback account view for stdlib diagnostics."""
-    conn = sqlite3.connect(str(db_path))
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        return build_simulation_performance(
+            initial_capital=10000.0, assets={"valuation_complete": False},
+            trade_count=0, recorded_fees=0.0, latest_trade_at=None, window_start=window_start,
+        )
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("BEGIN")
         cash_row = conn.execute(
             "SELECT value FROM system_stats WHERE key = 'simulation_cash'"
         ).fetchone()
@@ -550,22 +579,7 @@ def _collect_simulation_performance_sqlite_fallback(
             if window_start
             else 0
         )
-        snapshot_rows = [
-            dict(row)
-            for row in conn.execute(
-                """
-                SELECT s.total_assets, s.cash, s.positions_value,
-                       s.snapshot_date, s.created_at
-                FROM simulation_snapshots s
-                JOIN (
-                    SELECT snapshot_date, MAX(id) AS max_id
-                    FROM simulation_snapshots
-                    GROUP BY snapshot_date
-                ) latest ON latest.max_id = s.id
-                ORDER BY date(s.snapshot_date), s.id
-                """
-            ).fetchall()
-        ]
+        snapshot_rows = [dict(row) for row in conn.execute(_LATEST_SNAPSHOTS)]
     finally:
         conn.close()
 

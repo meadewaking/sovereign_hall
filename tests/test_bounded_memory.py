@@ -198,3 +198,24 @@ async def test_pinned_replay_samples_are_preserved_when_new_memory_exceeds_budge
     async with conn.execute('SELECT round_id FROM research_memories') as cur:
         assert [row[0] for row in await cur.fetchall()] == ['1']
     assert ArchiveStore.read(incoming['archive'])['memory']['round_id'] == '2'
+
+
+async def test_retrieval_counts_hits_and_eviction_prefers_low_value_rounds(memory_store):
+    from sovereign_hall.services.metabolism import ensure_schema
+    raw = sqlite3.connect(memory_store.db.db_path)
+    ensure_schema(raw)
+    # Odd rounds are valuable: they must outlive even rounds of the same bucket.
+    raw.executemany('INSERT INTO round_value(round_id,value,updated_at) VALUES (?,?,?)', [(str(n), 100.0 if n % 2 else 1.0, 'x') for n in range(80)])
+    raw.commit()
+    raw.close()
+    for number in range(80):
+        await memory_store.remember(episode(number, text='价值排序 '+str(number)),
+                                    available_at='2020-01-02T00:00:00+00:00')
+    conn = await memory_store.db._get_connection()
+    async with conn.execute('SELECT round_id FROM research_memories') as cur:
+        kept = {int(r[0]) for r in await cur.fetchall()}
+    assert 0 < len(kept) < 40 and all(n % 2 for n in kept)
+    assert await retrieve_memory(memory_store.db.db_path, '半导体研究', limit=3)
+    with sqlite3.connect(memory_store.db.db_path) as raw:
+        hits = dict(raw.execute('SELECT round_id,hits FROM memory_access'))
+        assert len(hits) >= 3 and set(hits.values()) == {1}  # one hit per round per retrieval

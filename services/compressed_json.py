@@ -5,7 +5,29 @@ import gzip
 import hashlib
 import json
 import os
+import zlib
 from pathlib import Path
+
+# In-row lossless form for large JSON text columns: magic + raw zlib stream.
+PACKED_TEXT_MAGIC = b'SHZ1'
+
+
+def pack_text(text: str, *, min_gain: float = .25) -> bytes | None:
+    """Verified packed form of ``text``, or None when it would not save enough."""
+    if not isinstance(text, str):
+        return None
+    raw = text.encode('utf-8')
+    packed = PACKED_TEXT_MAGIC + zlib.compress(raw, 9)
+    if len(packed) > len(raw) * (1 - min_gain) or zlib.decompress(packed[len(PACKED_TEXT_MAGIC):]) != raw:
+        return None
+    return packed
+
+
+def unpack_text(value):
+    """Original text of a packed column value; any other value is returned as is."""
+    if isinstance(value, (bytes, bytearray)) and bytes(value[:len(PACKED_TEXT_MAGIC)]) == PACKED_TEXT_MAGIC:
+        return zlib.decompress(bytes(value[len(PACKED_TEXT_MAGIC):])).decode('utf-8')
+    return value
 
 
 def compressed_path(path: Path) -> Path:

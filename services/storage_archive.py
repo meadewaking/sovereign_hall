@@ -86,6 +86,83 @@ def content_hash(value) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
+class ArchiveForgotten(RuntimeError):
+    """The record was deliberately forgotten by storage metabolism.
+
+    Callers that hydrate raw text treat this as "distilled away" rather than
+    corruption: the hot skeleton and digest remain authoritative.
+    """
+
+    def __init__(self, kind, key, revision, reason=None, replaced_by=None):
+        super().__init__(f'Archive record forgotten ({reason or "metabolism"}); original unavailable')
+        self.kind, self.key, self.revision = kind, key, revision
+        self.reason, self.replaced_by = reason, replaced_by
+
+
+_REVISION_RE = re.compile(rb'"revision"\s*:\s*"([0-9a-f]{64})"')
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
+
+
+def _ensure_forget_schema(conn):
+    # Created lazily (only in archives that metabolize), so archives that are
+    # repacked by archive_repack keep their strict table allowlist.
+    conn.execute('CREATE TABLE IF NOT EXISTS blob_refs(digest TEXT PRIMARY KEY, refs INTEGER NOT NULL) WITHOUT ROWID')
+    conn.execute('CREATE TABLE IF NOT EXISTS archive_tombstones('
+                 'kind TEXT NOT NULL, record_key TEXT NOT NULL, revision TEXT NOT NULL, '
+                 'reason TEXT NOT NULL, replaced_by TEXT, raw_bytes INTEGER, forgotten_at TEXT NOT NULL, '
+                 'PRIMARY KEY(kind,record_key,revision)) WITHOUT ROWID')
+    conn.execute('CREATE TABLE IF NOT EXISTS archive_meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID')
+
+
+def _meta(conn):
+    if not _has_table(conn, 'archive_meta'):
+        return {}
+    return dict(conn.execute('SELECT key,value FROM archive_meta'))
+
+
+def _refs_counted(meta, rowid):
+    """Whether this record's blobs are (or will be, by put) in blob_refs.
+
+    Backfill walks rowids (cursor, boundary]; records outside that window are
+    maintained incrementally by put/forget. Never decrement an uncounted record.
+    """
+    if not meta or 'refs_boundary' not in meta:
+        return False
+    if meta.get('refs_complete') == '1':
+        return True
+    return rowid > int(meta['refs_boundary']) or rowid <= int(meta.get('refs_cursor', 0))
+
+
+def _load_blob(conn, digest):
+    record = conn.execute('SELECT payload FROM archive_blobs WHERE digest=?', (digest,)).fetchone()
+    if record is None:
+        raise RuntimeError('Missing archive blob; restore unavailable')
+    return zlib.decompress(record[0])
+
+
+def _record_digests(conn, root, fmt):
+    """Distinct blob digests reachable from one record (equals _blob_plan keys)."""
+    found = {root}
+    if fmt == 2:
+        stack = [root]
+        while stack:
+            manifest = json.loads(_load_blob(conn, stack.pop()))
+            for refs in manifest.get('collections', {}).values():
+                found.update(ref for ref in refs if isinstance(ref, str))
+            for ref in manifest.get('objects', {}).values():
+                found.add(ref)
+                stack.append(ref)
+    return found
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
 class ArchiveStore:
     def __init__(self, path: str | Path, max_bytes: int = 1024**3):
         self.path = Path(path).resolve()
@@ -198,6 +275,14 @@ class ArchiveStore:
                     conn.execute("INSERT INTO document_search(rowid,content) VALUES (?,?)",
                                  (cursor.lastrowid, str(value.get("content") or "")))
                 added_bytes += len(packed)
+                if _has_table(conn, 'blob_refs'):
+                    rowid = exists[0] if exists else cursor.lastrowid
+                    if _refs_counted(_meta(conn), rowid):
+                        conn.executemany('INSERT INTO blob_refs VALUES (?,1) ON CONFLICT(digest) '
+                                         'DO UPDATE SET refs=refs+1', [(d,) for d in blobs])
+                if _has_table(conn, 'archive_tombstones'):
+                    conn.execute('DELETE FROM archive_tombstones WHERE kind=? AND record_key=? AND revision=?',
+                                 (kind, key, revision))
                 # Verify the entire reconstructed graph inside the transaction.
                 if canonical_bytes(self._read_record(conn, kind, key, revision)) != raw:
                     raise RuntimeError('Archive restore verification failed; hot evidence retained')
@@ -222,6 +307,12 @@ class ArchiveStore:
         row = conn.execute('SELECT payload FROM records WHERE kind=? AND record_key=? AND revision=?',
                            (kind, key, revision)).fetchone()
         if row is None:
+            if _has_table(conn, 'archive_tombstones'):
+                stone = conn.execute('SELECT reason,replaced_by FROM archive_tombstones '
+                                     'WHERE kind=? AND record_key=? AND revision=?', (kind, key, revision)).fetchone()
+                if stone:
+                    raise ArchiveForgotten(kind, key, revision, stone[0],
+                                           json.loads(stone[1]) if stone[1] else None)
             raise RuntimeError('Missing archive record; restore unavailable')
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='packed_records'").fetchone():
             packed = conn.execute('SELECT block_hash,raw_offset,raw_bytes FROM packed_records '
@@ -267,11 +358,31 @@ class ArchiveStore:
         path = Path(locator['archive_path'])
         conn = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)
         try:
-            value = ArchiveStore._read_record(conn, locator['kind'], locator['key'], locator['revision'])
+            kind, key, revision = locator['kind'], locator['key'], locator['revision']
+            for _hop in range(8):
+                try:
+                    value = ArchiveStore._read_record(conn, kind, key, revision)
+                    break
+                except ArchiveForgotten as forgotten:
+                    # A compacted batch keeps every surviving member verbatim
+                    # (member_hash still verifies), so member reads follow it.
+                    if 'member' not in locator or not forgotten.replaced_by:
+                        raise
+                    replacement = forgotten.replaced_by
+                    kind, key, revision = replacement['kind'], replacement['key'], replacement['revision']
+            else:
+                raise RuntimeError('Archive replacement chain too long')
             if 'member' in locator:
                 if locator['kind'] != 'payload_batch':
                     raise RuntimeError('Invalid archive member selector')
                 member = value.get('members', {}).get(locator['member'])
+                if member is None and _has_table(conn, 'archive_tombstones'):
+                    stone = conn.execute("SELECT reason FROM archive_tombstones WHERE kind='payload_member' "
+                                         "AND record_key=? AND revision=?",
+                                         (locator['member'], str(locator.get('member_hash')))).fetchone()
+                    if stone:
+                        raise ArchiveForgotten('payload_member', locator['member'],
+                                               locator.get('member_hash'), stone[0])
                 if (member is None or content_hash(member) != locator.get('member_hash')
                         or str(member.get('id')) != locator['member'].partition(':')[2]):
                     raise RuntimeError('Archive member checksum mismatch')
@@ -425,6 +536,323 @@ class ArchiveStore:
             if not success:
                 target_path.unlink(missing_ok=True)
 
+    def _connect_rw(self):
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.execute('PRAGMA synchronous=FULL')
+        return conn
+
+    def backfill_refs(self, *, budget_seconds=1.0, batch=500) -> dict:
+        """Resumable one-time refcount build for an existing archive."""
+        report = {'records_counted': 0, 'complete': False}
+        # A fresh archive starts fully counted (boundary 0), so put maintains it.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + budget_seconds
+        with archive_write_lock(self.path):
+            conn = self._connect_rw()
+            try:
+                _ensure_forget_schema(conn)
+                conn.commit()
+                meta = _meta(conn)
+                if 'refs_boundary' not in meta:
+                    boundary = conn.execute('SELECT COALESCE(max(rowid),0) FROM records').fetchone()[0] \
+                        if _has_table(conn, 'records') else 0
+                    conn.executemany('INSERT OR REPLACE INTO archive_meta VALUES (?,?)',
+                                     [('refs_boundary', str(boundary)), ('refs_cursor', '0'),
+                                      ('refs_complete', '0')])
+                    conn.commit()
+                    meta = _meta(conn)
+                if meta.get('refs_complete') == '1':
+                    report['complete'] = True
+                    return report
+                boundary, cursor = int(meta['refs_boundary']), int(meta['refs_cursor'])
+                while True:
+                    rows = conn.execute(
+                        'SELECT r.rowid,c.root_hash,c.format FROM records r JOIN cas_records c '
+                        'ON c.kind=r.kind AND c.record_key=r.record_key AND c.revision=r.revision '
+                        'WHERE r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT ?',
+                        (cursor, boundary, batch)).fetchall() if boundary else []
+                    conn.execute('BEGIN IMMEDIATE')
+                    if not rows:
+                        conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('refs_complete','1')")
+                        conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('refs_cursor',?)",
+                                     (str(boundary),))
+                        conn.commit()
+                        report['complete'] = True
+                        break
+                    counts = {}
+                    for _rowid, root, fmt in rows:
+                        for digest in _record_digests(conn, root, fmt):
+                            counts[digest] = counts.get(digest, 0) + 1
+                    conn.executemany('INSERT INTO blob_refs VALUES (?,?) ON CONFLICT(digest) '
+                                     'DO UPDATE SET refs=refs+excluded.refs', list(counts.items()))
+                    cursor = rows[-1][0]
+                    conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('refs_cursor',?)", (str(cursor),))
+                    conn.commit()
+                    report['records_counted'] += len(rows)
+                    if time.monotonic() >= deadline:
+                        break
+                report['cursor'], report['boundary'] = cursor, boundary
+                return report
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def refs_complete(self) -> bool:
+        if not self.path.exists():
+            return False
+        conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            return _meta(conn).get('refs_complete') == '1'
+        finally:
+            conn.close()
+
+    def forget(self, items, *, reason: str, replaced_by: dict | None = None, guard=None) -> dict:
+        """Delete records, leaving tombstones; blobs are released by refcount.
+
+        ``items`` are (kind, key, revision). ``payload_member`` items only write
+        a tombstone (the member itself leaves when its batch is compacted).
+        ``guard(conn, items) -> items`` runs under the write lock inside the
+        deleting transaction, so it can re-verify candidates against live
+        state that no other archive writer can change before the commit.
+        """
+        report = {'forgotten': 0, 'raw_bytes': 0, 'missing': 0, 'guarded': 0}
+        if not self.path.exists():
+            return report
+        replaced = json.dumps(replaced_by, sort_keys=True) if replaced_by else None
+        with archive_write_lock(self.path):
+            conn = self._connect_rw()
+            try:
+                _ensure_forget_schema(conn)
+                conn.commit()
+                packed = _has_table(conn, 'packed_records')
+                conn.execute('BEGIN IMMEDIATE')
+                if guard is not None:
+                    items = list(items)
+                    kept = list(guard(conn, items))
+                    report['guarded'] = len(items) - len(kept)
+                    items = kept
+                meta = _meta(conn)
+                now = _utc_now()
+                for kind, key, revision in items:
+                    if kind == 'payload_member':
+                        conn.execute('INSERT OR REPLACE INTO archive_tombstones VALUES (?,?,?,?,?,?,?)',
+                                     (kind, key, revision, reason, None, None, now))
+                        report['forgotten'] += 1
+                        continue
+                    row = conn.execute('SELECT rowid,raw_bytes FROM records WHERE kind=? AND record_key=? '
+                                       'AND revision=?', (kind, key, revision)).fetchone()
+                    if row is None:
+                        report['missing'] += 1
+                        continue
+                    rowid, raw_bytes = row
+                    if kind == 'document':
+                        # Contentless FTS5 deletes need the original indexed text.
+                        value = self._read_record(conn, kind, key, revision)
+                        conn.execute("INSERT INTO document_search(document_search,rowid,content) "
+                                     "VALUES ('delete',?,?)", (rowid, str(value.get('content') or '')))
+                    cas = conn.execute('SELECT root_hash,format FROM cas_records WHERE kind=? AND record_key=? '
+                                       'AND revision=?', (kind, key, revision)).fetchone()
+                    if cas and _refs_counted(meta, rowid):
+                        conn.executemany('UPDATE blob_refs SET refs=refs-1 WHERE digest=?',
+                                         [(d,) for d in _record_digests(conn, cas[0], cas[1])])
+                    for table in ('records', 'cas_records', 'memory_index') + (('packed_records',) if packed else ()):
+                        conn.execute(f'DELETE FROM {table} WHERE kind=? AND record_key=? AND revision=?',
+                                     (kind, key, revision))
+                    conn.execute('INSERT OR REPLACE INTO archive_tombstones VALUES (?,?,?,?,?,?,?)',
+                                 (kind, key, revision, reason, replaced, raw_bytes, now))
+                    report['forgotten'] += 1
+                    report['raw_bytes'] += raw_bytes
+                conn.commit()
+                return report
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def sweep(self, *, budget_seconds=1.0, batch=2000, vacuum_pages=4096) -> dict:
+        """Release unreferenced blobs once refcounts are complete; then shrink."""
+        report = {'blobs_deleted': 0, 'blob_bytes': 0, 'pages_vacuumed': 0, 'ready': False}
+        if not self.path.exists():
+            return report
+        deadline = time.monotonic() + budget_seconds
+        with archive_write_lock(self.path):
+            conn = self._connect_rw()
+            try:
+                meta = _meta(conn)
+                if meta.get('refs_complete') != '1' or _has_table(conn, 'packed_records'):
+                    return report
+                report['ready'] = True
+                if not _has_table(conn, 'archive_blobs'):
+                    return report
+                orphan_done = meta.get('orphan_sweep') == '1'
+                while True:
+                    conn.execute('BEGIN IMMEDIATE')
+                    digests = [r[0] for r in conn.execute(
+                        'SELECT digest FROM blob_refs WHERE refs<=0 LIMIT ?', (batch,))]
+                    if not digests and not orphan_done:
+                        # Blobs that no counted record reaches (e.g. left by old migrations).
+                        digests = [r[0] for r in conn.execute(
+                            'SELECT b.digest FROM archive_blobs b WHERE NOT EXISTS('
+                            'SELECT 1 FROM blob_refs r WHERE r.digest=b.digest) LIMIT ?', (batch,))]
+                        if not digests:
+                            conn.execute("INSERT OR REPLACE INTO archive_meta VALUES ('orphan_sweep','1')")
+                            orphan_done = True
+                    if not digests:
+                        conn.commit()
+                        break
+                    marks = ','.join('?' for _ in digests)
+                    report['blob_bytes'] += conn.execute(
+                        f'SELECT COALESCE(sum(length(payload)),0) FROM archive_blobs WHERE digest IN ({marks})',
+                        digests).fetchone()[0]
+                    conn.execute(f'DELETE FROM archive_blobs WHERE digest IN ({marks})', digests)
+                    conn.execute(f'DELETE FROM blob_refs WHERE digest IN ({marks})', digests)
+                    conn.commit()
+                    report['blobs_deleted'] += len(digests)
+                    if time.monotonic() >= deadline:
+                        break
+                if vacuum_pages and conn.execute('PRAGMA auto_vacuum').fetchone()[0] == 2:
+                    before = conn.execute('PRAGMA freelist_count').fetchone()[0]
+                    conn.execute(f'PRAGMA incremental_vacuum({int(vacuum_pages)})').fetchall()
+                    report['pages_vacuumed'] = before - conn.execute('PRAGMA freelist_count').fetchone()[0]
+                return report
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def referenced_revisions(self, kinds=('research_memory', 'memory_unit'), *,
+                             cache: dict | None = None, conn=None) -> set:
+        """Revisions named by locators nested inside archived records.
+
+        Records are immutable per revision, so ``cache`` (a dict owned by the
+        caller) memoizes each record's references: repeat calls only decode
+        records added since, yet always reflect the records live right now.
+        ``conn`` lets a caller check inside its own write transaction.
+        """
+        found = set()
+        own = conn is None
+        if own:
+            if not self.path.exists():
+                return found
+            conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            if not _has_table(conn, 'cas_records'):
+                return found
+            marks = ','.join('?' for _ in kinds)
+            seen = set()
+            for ident in conn.execute(f'SELECT kind,record_key,revision,root_hash FROM cas_records '
+                                      f'WHERE kind IN ({marks})', tuple(kinds)).fetchall():
+                refs = cache.get(ident) if cache is not None else None
+                if refs is None:
+                    refs = frozenset(m.decode() for m in _REVISION_RE.findall(_load_blob(conn, ident[3])))
+                    if cache is not None:
+                        cache[ident] = refs
+                seen.add(ident)
+                found |= refs
+            if cache is not None:
+                for ident in [i for i in cache if i not in seen]:
+                    del cache[ident]
+            return found
+        finally:
+            if own:
+                conn.close()
+
+    @staticmethod
+    def has_newer_revision(conn, kind: str, key: str, revision: str) -> bool:
+        """True while a later revision of the same record is still live."""
+        row = conn.execute('SELECT rowid FROM records WHERE kind=? AND record_key=? AND revision=?',
+                           (kind, key, revision)).fetchone()
+        return row is not None and conn.execute(
+            'SELECT 1 FROM records WHERE kind=? AND record_key=? AND rowid>? LIMIT 1',
+            (kind, key, row[0])).fetchone() is not None
+
+    def superseded_candidates(self, protected: set, *, keep_per_day=1,
+                              kinds=('memory_unit', 'round'), limit=2000) -> list:
+        """Old revisions needed neither for latest nor point-in-time (per day) reads."""
+        if not self.path.exists():
+            return []
+        kinds = tuple(kinds)
+        conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            marks = ','.join('?' for _ in kinds)
+            rows = conn.execute(
+                'SELECT r.rowid,r.kind,r.record_key,r.revision,i.available_at FROM records r '
+                'LEFT JOIN memory_index i ON i.kind=r.kind AND i.record_key=r.record_key AND i.revision=r.revision '
+                f'WHERE r.kind IN ({marks}) AND (r.kind,r.record_key) IN ('
+                f'SELECT kind,record_key FROM records WHERE kind IN ({marks}) '
+                'GROUP BY kind,record_key HAVING count(*)>1)', kinds + kinds).fetchall()
+        finally:
+            conn.close()
+        groups = {}
+        for row in rows:
+            groups.setdefault((row[1], row[2]), []).append(row)
+        out = []
+        for (kind, key), revs in sorted(groups.items()):
+            revs.sort(key=lambda r: r[0], reverse=True)
+            kept_days = {}
+            for index, (_rowid, _kind, _key, revision, available_at) in enumerate(revs):
+                day = (available_at or '')[:10]
+                if index == 0 or revision in protected:
+                    kept_days[day] = kept_days.get(day, 0) + 1
+                    continue
+                # Point-in-time reads keep the latest revision of each day.
+                if keep_per_day > 0 and day and kept_days.get(day, 0) < keep_per_day:
+                    kept_days[day] = kept_days.get(day, 0) + 1
+                    continue
+                out.append((kind, key, revision))
+                if len(out) >= limit:
+                    return out
+        return out
+
+    def revisions(self, kind: str, key: str) -> list:
+        """All live revisions of one record, oldest first."""
+        if not self.path.exists():
+            return []
+        conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            if not _has_table(conn, 'records'):
+                return []
+            return [r[0] for r in conn.execute(
+                'SELECT revision FROM records WHERE kind=? AND record_key=? ORDER BY rowid', (kind, key))]
+        finally:
+            conn.close()
+
+    def tombstoned(self, items) -> set:
+        """Subset of (kind, key, revision) items that carry a tombstone."""
+        items = list(items)
+        if not items or not self.path.exists():
+            return set()
+        conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            if not _has_table(conn, 'archive_tombstones'):
+                return set()
+            return {tuple(item) for item in items if conn.execute(
+                'SELECT 1 FROM archive_tombstones WHERE kind=? AND record_key=? AND revision=?',
+                tuple(item)).fetchone()}
+        finally:
+            conn.close()
+
+    def usage(self) -> dict:
+        """Live bytes (file minus reusable free pages) against the fixed budget."""
+        if not self.path.exists():
+            return {'used_bytes': 0, 'max_bytes': self.max_bytes, 'ratio': 0.0, 'free_bytes': 0}
+        conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+        try:
+            page_size = conn.execute('PRAGMA page_size').fetchone()[0]
+            free = conn.execute('PRAGMA freelist_count').fetchone()[0] * page_size
+        finally:
+            conn.close()
+        used = max(0, self.path.stat().st_size - free)
+        return {'used_bytes': used, 'max_bytes': self.max_bytes,
+                'ratio': used / max(1, self.max_bytes), 'free_bytes': free}
+
     def latest_locator(self, kind: str, key: str) -> dict | None:
         if not self.path.exists():
             return None
@@ -479,7 +907,11 @@ async def hydrate_payload(conn, kind: str, row: dict, field: str) -> dict:
     ) as cursor:
         archived = await cursor.fetchone()
     if archived:
-        original = await asyncio.to_thread(ArchiveStore.read, json.loads(archived[0]))
+        try:
+            original = await asyncio.to_thread(ArchiveStore.read, json.loads(archived[0]))
+        except ArchiveForgotten:
+            # Distilled away by metabolism: the hot skeleton stays authoritative.
+            return row
         row[field] = original.get(field)
         if kind == "document":
             row["embedding"] = original.get("embedding")

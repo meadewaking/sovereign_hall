@@ -614,7 +614,8 @@ class DatabaseService:
 
         async with conn.execute(
             """
-            SELECT id, LENGTH(COALESCE(content, '')) AS content_len
+            SELECT id, LENGTH(COALESCE(content, '')) AS content_len,
+                   content = '' AND COALESCE(content_hash, '') <> '' AS body_forgotten
             FROM documents
             WHERE id = ?
                OR (? <> '' AND url = ? AND url <> '')
@@ -654,6 +655,8 @@ class DatabaseService:
         )
 
         if existing:
+            if not round_id and existing["body_forgotten"]:
+                return False  # cleared by the metabolism; only a round may revive it
             if len(content) > int(existing["content_len"] or 0):
                 # The matching URL/id row and matching content-hash row can be
                 # different legacy records.  Updating the former to the
@@ -696,6 +699,8 @@ class DatabaseService:
             await self._link_round_document(conn, round_id, str(existing["id"]))
             return False
 
+        if not round_id and await self._document_forgotten(conn, url, content_hash):
+            return False
         await conn.execute("""
             INSERT INTO documents
             (id, title, content, url, source, sector, keywords, publish_time,
@@ -704,6 +709,23 @@ class DatabaseService:
         """, values + (round_id,))
         await self._link_round_document(conn, round_id, str(doc_id))
         return True
+
+    @staticmethod
+    async def _document_forgotten(conn, url: str, content_hash: str) -> bool:
+        """Unlinked snippets the metabolism already deleted are not re-ingested."""
+        from .metabolism import fingerprints
+        marks = fingerprints(url, content_hash)
+        if not marks:
+            return False
+        try:
+            async with conn.execute(
+                f"SELECT 1 FROM document_fingerprints WHERE fingerprint IN "
+                f"({','.join('?' for _ in marks)}) LIMIT 1",
+                marks,
+            ) as cursor:
+                return await cursor.fetchone() is not None
+        except aiosqlite.OperationalError:
+            return False
 
     async def _link_round_document(
         self,
@@ -773,7 +795,8 @@ class DatabaseService:
 
             async with conn.execute(
                 """
-                SELECT id, LENGTH(COALESCE(content, '')) AS content_len
+                SELECT id, LENGTH(COALESCE(content, '')) AS content_len,
+                   content = '' AND COALESCE(content_hash, '') <> '' AS body_forgotten
                 FROM documents
                 WHERE id = ?
                    OR (? <> '' AND url = ? AND url <> '')
@@ -813,6 +836,8 @@ class DatabaseService:
             )
 
             if existing:
+                if not round_id and existing["body_forgotten"]:
+                    continue  # cleared by the metabolism; only a round may revive it
                 if len(content) > int(existing["content_len"] or 0):
                     async with conn.execute(
                         """
@@ -847,6 +872,8 @@ class DatabaseService:
                 await self._link_round_document(conn, round_id, str(existing["id"]))
                 continue
 
+            if not round_id and await self._document_forgotten(conn, url, content_hash):
+                continue
             await conn.execute(
                 """
                 INSERT INTO documents
@@ -1006,7 +1033,9 @@ class DatabaseService:
         """搜索文档"""
         await self._ensure_initialized()
         conn = await self._get_connection()
-        sql = "SELECT * FROM documents WHERE COALESCE(source, '') <> 'obsidian_wiki'"
+        # '' marks a body cleared by the metabolism; NULL bodies are cold but readable.
+        sql = ("SELECT * FROM documents WHERE COALESCE(source, '') <> 'obsidian_wiki' "
+               "AND (content IS NULL OR content <> '')")
         params = []
 
         if sector:

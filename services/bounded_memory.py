@@ -12,7 +12,7 @@ import json
 import re
 
 from ..core.config import get_config
-from .storage_archive import ArchiveStore, canonical_bytes, content_hash
+from .storage_archive import ArchiveForgotten, ArchiveStore, canonical_bytes, content_hash
 
 
 def normalized(value):
@@ -152,6 +152,11 @@ class BoundedMemoryStore:
             rows = await cur.fetchall()
         async with conn.execute("SELECT record_id FROM storage_pins WHERE kind IN ('round','memory')") as cur:
             pins = {r[0] for r in await cur.fetchall()}
+        values = {}
+        async with conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_value'") as cur:
+            if await cur.fetchone():
+                async with conn.execute('SELECT round_id,value FROM round_value') as cur:
+                    values = dict(await cur.fetchall())
         candidates = []
         for row in rows:
             memory = json.loads(row[4])
@@ -160,7 +165,7 @@ class BoundedMemoryStore:
             candidates.append({'id': (row[0], row[1]), 'cost': byte_cost(memory, *row[:4]),
                 'bucket': (normalized(row[2]), memory.get('outcome', 'neutral')),
                 'priority': memory.get('sample_priority', ''), 'protected': protected,
-                'locator': memory.get('locator')})
+                'value': float(values.get(row[0]) or 0), 'locator': memory.get('locator')})
         used = sum(r['cost'] for r in candidates)
         removed = set()
         while used > self.budgets['episodic']:
@@ -170,11 +175,14 @@ class BoundedMemoryStore:
             totals, counts = defaultdict(int), defaultdict(int)
             for r in candidates:
                 totals[r['bucket']] += r['cost']; counts[r['bucket']] += 1
-            # Keep topic/outcome coverage while space permits; deterministic
-            # random priorities avoid a successful/recent-only replay buffer.
+            # Keep topic/outcome coverage while space permits; within a bucket
+            # the lowest metabolism value goes first, then deterministic random.
             victim = max(eligible, key=lambda r: (counts[r['bucket']] > 1,
-                         totals[r['bucket']], r['priority']))
-            await asyncio.to_thread(ArchiveStore.read, victim['locator'])
+                         totals[r['bucket']], -r['value'], r['priority']))
+            try:
+                await asyncio.to_thread(ArchiveStore.read, victim['locator'])
+            except ArchiveForgotten:
+                pass  # already forgotten by value; nothing more to preserve
             await conn.execute('DELETE FROM research_memories WHERE round_id=? AND source_hash=?', victim['id'])
             candidates.remove(victim); removed.add(victim['id']); used -= victim['cost']
         return removed, used > self.budgets['episodic']
@@ -231,7 +239,10 @@ class BoundedMemoryStore:
                     break
                 if victim_key in pins:
                     continue
-                await asyncio.to_thread(ArchiveStore.read, json.loads(pointer))
+                try:
+                    await asyncio.to_thread(ArchiveStore.read, json.loads(pointer))
+                except ArchiveForgotten:
+                    pass
                 await conn.execute('DELETE FROM memory_units WHERE layer=? AND memory_key=?', (layer, victim_key))
                 used -= victim_cost
         return 'UPDATE' if existing else 'ADD'
@@ -276,7 +287,10 @@ async def retrieve_units(db_path, query, cutoff, *, limit=12):
         async with conn.execute('SELECT locator_json FROM memory_units WHERE topic=? AND available_at<=?', (query, cutoff)) as cur:
             for row in await cur.fetchall():
                 locator = json.loads(row[0]); paths.add(locator['archive_path'])
-                units.append(await asyncio.to_thread(ArchiveStore.read, locator))
+                try:
+                    units.append(await asyncio.to_thread(ArchiveStore.read, locator))
+                except ArchiveForgotten:
+                    continue
         # Historical paths must survive replacement/deletion of a hot unit.
         async with conn.execute("SELECT DISTINCT json_extract(locator_json,'$.archive_path') FROM storage_jobs WHERE kind='round' AND locator_json IS NOT NULL") as cur:
             paths.update(r[0] for r in await cur.fetchall())

@@ -29,6 +29,11 @@ ALLOCATION_BLOCK_BYTES = 4096
 STORAGE_STATUS_FILENAME = "storage_status.json"
 
 
+def _brief(report: Any, limit: int = 1500) -> str:
+    text = json.dumps(report, ensure_ascii=False, default=str, separators=(',', ':'))
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
 async def _pragma(conn, statement):
     """Finish row-returning settings before another connection can write.
 
@@ -327,6 +332,7 @@ def runtime_storage_read_model(
     )
     if use_cache and cached.get('research_round_allowed') is False:
         research_round_allowed = False
+    metabolism_hold = bool(use_cache and cached.get('metabolism_hold'))
     unterminated_round_count = _unterminated_round_count(db_path)
     blockers = []
     if not runner.get("pid_alive"):
@@ -339,6 +345,8 @@ def runtime_storage_read_model(
         blockers.append("database_storage_pressure")
     if not knowledge.get("bulk_writes_allowed"):
         blockers.append("knowledge_storage_pressure")
+    if metabolism_hold:
+        blockers.append("storage_metabolism_hold")
     return {
         "database": database,
         "knowledge": knowledge,
@@ -406,12 +414,16 @@ class StorageSnapshot:
     checked_at: str
     recovery_targets: tuple[str, ...] = ()
     resume_pending: tuple[str, ...] = ()
+    # Above the maintenance watermark, a blocked/stalled metabolism pauses new
+    # research until consolidation brings every store back below it.
+    metabolism_hold: bool = False
 
     @property
     def research_round_allowed(self) -> bool:
         # Recovery keeps its 60% objective across rounds. Below the write gate,
         # research can continue rather than waiting hours for protected history.
-        return self.database.bulk_writes_allowed and self.knowledge.bulk_writes_allowed and not self.resume_pending
+        return (self.database.bulk_writes_allowed and self.knowledge.bulk_writes_allowed
+                and not self.resume_pending and not self.metabolism_hold)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -421,6 +433,7 @@ class StorageSnapshot:
             "research_round_allowed": self.research_round_allowed,
             'recovery_targets': list(self.recovery_targets),
             'resume_pending': list(self.resume_pending),
+            'metabolism_hold': self.metabolism_hold,
         }
 
 
@@ -434,7 +447,11 @@ def storage_pressure_message(snapshot: StorageSnapshot, maintenance: Dict[str, A
                  + int(archive.get('cache', {}).get('reclaimed_bytes', 0))) / MIB
     stalled = (archive.get('status') in ('completed', 'backoff')
                and not archive.get('progressed') and not archive.get('can_continue'))
-    if archive.get('error'):
+    if snapshot.metabolism_hold:
+        action = '存储新陈代谢受阻或无进展，暂停新研究，等待提炼/整理把容量降到维护水位以下'
+        if archive.get('error'):
+            action += f"（{str(archive.get('error'))[:120]}）"
+    elif archive.get('error'):
         action = '在线归档失败，原始数据已保留；等待重试'
     elif maintenance.get('status') == 'waiting_for_reader':
         action = '有读取连接阻止释放日志空间，进程保持运行并稍后重试'
@@ -466,6 +483,8 @@ def storage_capacity_state(snapshot: StorageSnapshot, maintenance: Dict[str, Any
     """Capacity pressure pauses producers; it never requires process exit."""
     if snapshot.research_round_allowed and not snapshot.recovery_targets:
         return 'ready'
+    if snapshot.metabolism_hold:
+        return 'waiting_for_metabolism'
     archive = maintenance.get('archive', {})
     if archive.get('status') == 'archive_blocked' or archive.get('error'):
         return 'maintenance_error'
@@ -504,6 +523,7 @@ class StorageGovernor:
         self._archive_retry_stores = None
         self._archive_retry_signature = None
         self._last_archive_report: Dict[str, Any] = {}
+        self._last_background_report: Dict[str, Any] = {}
         self.archive_state_path = self.db_path.parent / 'storage_archive_state.json'
         self._wiki_archive_recent = False
         self._wiki_source_after = None
@@ -517,6 +537,18 @@ class StorageGovernor:
         self._feedback_retry_after = {}
         self._background_task = None
         self._background_stop = asyncio.Event()
+        self.metabolism_config = config.get('metabolism', {}) or {}
+        # Health of the reclaim pipeline (background compaction, archival,
+        # metabolism). Admission consults it: above the maintenance watermark a
+        # blocked/stalled pipeline holds research instead of silently growing.
+        self.metabolism_health: Dict[str, Any] = {'state': 'idle', 'failures': 0, 'stalled_steps': 0,
+                                                  'error': None, 'since': None}
+        self._metabolism_hold = False
+        self._background_delay = 5.0
+        self._distiller_token_stats = None
+        self._distiller_budget_ok = None
+        self._distiller_llm = None
+        self._distilling = False
         try:
             archive_state = json.loads(self.archive_state_path.read_text())
             self._wiki_archive_after = archive_state.get('wiki_after')
@@ -538,6 +570,7 @@ class StorageGovernor:
                     and audit.get('seconds') in (5, 10, 20)):
                 self._round_audit_budget = audit
             self._round_audit_deferred_count = max(0, int(archive_state.get('audit_deferred_rounds', 0)))
+            self._metabolism_hold = archive_state.get('metabolism_hold') is True
             if not isinstance(self._wiki_archive_after, str):
                 self._wiki_archive_after = None
         except (OSError, ValueError, TypeError, AttributeError):
@@ -554,7 +587,41 @@ class StorageGovernor:
             'recovery_result': self._recovery_result,
             'round_audit_budget': self._round_audit_budget,
             'audit_deferred_rounds': self._round_audit_deferred_count,
+            'metabolism_hold': self._metabolism_hold,
         })
+
+    def record_metabolism(self, *, progressed: bool, error: Optional[str] = None,
+                          source: str = 'background') -> str:
+        """Fold one reclaim attempt into the pipeline health; return the new state."""
+        health = self.metabolism_health
+        previous = health['state']
+        if error:
+            health['failures'] += 1
+            health['stalled_steps'] = 0
+            state = 'blocked'
+            health['error'] = str(error)[:500]
+        elif progressed:
+            health['failures'] = 0
+            health['stalled_steps'] = 0
+            health['error'] = None
+            state = 'progressing'
+        else:
+            health['stalled_steps'] += 1
+            stall_steps = max(1, int(self.metabolism_config.get('stall_steps', 3)))
+            state = 'stalled' if health['stalled_steps'] >= stall_steps else (
+                previous if previous in ('progressing', 'stalled') else 'idle')
+        if state != previous:
+            health['since'] = datetime.now(timezone.utc).isoformat()
+        health.update(state=state, source=source)
+        return state
+
+    def _metabolism_blocks_admission(self) -> bool:
+        return self.metabolism_health['state'] in ('blocked', 'stalled')
+
+    @property
+    def last_archive(self) -> Dict[str, Any]:
+        """Latest archive_history outcome, independent of online maintenance."""
+        return self._last_archive_report
 
     async def initialize(self) -> StorageSnapshot:
         conn = await self.database_service._get_connection()
@@ -583,40 +650,176 @@ class StorageGovernor:
         if self._background_task is None:
             self._background_task = asyncio.create_task(self._background_loop(), name='storage-compaction')
 
+    def configure_distiller(self, *, token_stats=None, budget_ok=None):
+        """Share the runner's token accounting so sleep-time distillation counts against the daily budget."""
+        self._distiller_token_stats = token_stats
+        self._distiller_budget_ok = budget_ok
+
+    def _distiller_client(self):
+        profile = self.metabolism_config.get('llm_profile')
+        if profile and self._distiller_llm is None:
+            from .llm_client import LLMClient
+            self._distiller_llm = LLMClient(max_concurrent=1, profile=profile,
+                                            token_stats=self._distiller_token_stats)
+        return self._distiller_llm
+
+    async def distill(self, *, budget_seconds: float) -> Dict[str, Any]:
+        if (self._distilling or budget_seconds < 1 or self._background_stop.is_set()
+                or not self.metabolism_config.get('enabled', True)):
+            return {}
+        from .distiller import Distiller
+        self._distilling = True
+        try:
+            # Own short write transactions; never hold the storage lock across model calls.
+            report = await Distiller(self.db_path, self.metabolism_config, llm=self._distiller_client(),
+                                     budget_ok=self._distiller_budget_ok).run(budget_seconds=budget_seconds)
+        finally:
+            self._distilling = False
+        if report.get('llm_calls') or report.get('fallback_digests'):
+            logger.info('DISTILL %s', _brief(report))
+        return report
+
     async def close(self):
         self._background_stop.set()
-        if self._background_task is not None:
-            # Do not abandon a running SQLite thread during an atomic switch.
-            try:
-                await await_storage_task(self._background_task)
-            finally:
-                self._background_task = None
+        try:
+            if self._background_task is not None:
+                # Do not abandon a running SQLite thread during an atomic switch.
+                try:
+                    await await_storage_task(self._background_task)
+                finally:
+                    self._background_task = None
+        finally:
+            if self._distiller_llm is not None:
+                await self._distiller_llm.close()
+                self._distiller_llm = None
 
     async def _background_loop(self):
         from .storage_reclaim import reclaim_pages
+        base_delay = 5.0
+        max_delay = max(base_delay, float(self.metabolism_config.get('background_max_backoff_seconds', 600)))
+        last_error = None
+        repeats = 0
         while not self._background_stop.is_set():
+            # Idle polls stay cheap, but must not reset an error backoff.
+            delay = base_delay if last_error is None else self._background_delay
             try:
                 snap = self._last_snapshot
                 connection = getattr(self.database_service,'_connection',None)
-                if (snap is not None and 'database' in self._recovery_targets
-                        and snap.database.ratio>snap.database.target_ratio
-                        and not self._lock.locked() and not (connection and connection.in_transaction)):
+                idle = not self._lock.locked() and not (connection and connection.in_transaction)
+                recovering = (snap is not None and 'database' in self._recovery_targets
+                              and snap.database.ratio>snap.database.target_ratio)
+                metabolize = snap is not None and idle and await self._metabolism_due(snap)
+                if idle and (recovering or metabolize):
                     async with self._lock:
-                        result = await self._database_compaction_step()
+                        result = await self._database_compaction_step() if recovering else {}
+                        if metabolize:
+                            result['metabolism'] = await self._metabolism_step(snap)
                         freed = await storage_worker(reclaim_pages,self.db_path)
                         result['page_reclaim'] = freed
-                        self.last_maintenance = {'status':'completed','background':True,'archive':result}
+                        progressed = bool(result.get('progressed') or freed.get('pages_reclaimed')
+                                          or result.get('metabolism',{}).get('progressed'))
+                        self.record_metabolism(progressed=progressed, source='background')
+                        self._last_background_report = result
                         self.invalidate_snapshot()
                         await self.snapshot(refresh=True)
-                        logger.info('STORAGE_BACKGROUND %s',result)
+                        if progressed or last_error is not None:
+                            logger.info('STORAGE_BACKGROUND %s',_brief(result))
+                        last_error, repeats = None, 0
+                        if not progressed and not (result.get('can_continue')
+                                                   or result.get('metabolism',{}).get('can_continue')):
+                            # Nothing safely reclaimable right now; back off.
+                            delay = min(max_delay, self._background_delay*2)
             except Exception as exc:
                 # This worker owns only its separate connections. Never roll
                 # back an unrelated research/account transaction on failure.
-                logger.exception('STORAGE_BACKGROUND_ERROR %s',exc)
+                message = str(exc) or type(exc).__name__
+                self.record_metabolism(progressed=False, error=message, source='background')
+                if message != last_error:
+                    logger.exception('STORAGE_BACKGROUND_ERROR %s',exc)
+                    last_error, repeats = message, 0
+                else:
+                    repeats += 1
+                    if repeats in (1, 10, 100) or repeats % 500 == 0:
+                        logger.warning('STORAGE_BACKGROUND_ERROR repeated=%s next_retry=%.0fs %s',
+                                       repeats, min(max_delay, self._background_delay*2), message)
+                delay = min(max_delay, self._background_delay*2)
+            self._background_delay = delay
             try:
-                await asyncio.wait_for(self._background_stop.wait(), timeout=5)
+                await asyncio.wait_for(self._background_stop.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
+
+    def _metabolism_worker(self):
+        if getattr(self, '_metabolism', None) is None:
+            from .metabolism import MetabolismWorker
+            from .storage_archive import ArchiveStore
+            archive = ArchiveStore(self.db_path.parent/'storage_archives'/'research.sqlite3',
+                                   int(self.db_config.get('archive_max_bytes', 1024**3)))
+            self._metabolism = MetabolismWorker(self.db_path, archive, self.metabolism_config,
+                                                wiki_root=self.knowledge_root)
+        return self._metabolism
+
+    async def _metabolism_due(self, snap) -> bool:
+        """Either fixed-budget store above its target watermark."""
+        if not self.metabolism_config.get('enabled', True):
+            return False
+        if snap.database.ratio > snap.database.target_ratio:
+            return True
+        worker = self._metabolism_worker()
+        usage = await asyncio.to_thread(worker.archive.usage)
+        return usage['ratio'] > float(worker.config['archive_target_ratio'])
+
+    async def _metabolism_step(self, snap, budget_seconds: float | None = None) -> Dict[str, Any]:
+        worker = self._metabolism_worker()
+        budget = float(budget_seconds or self.metabolism_config.get('step_budget_seconds', 4))
+        report = await storage_worker(worker.step, db_ratio=snap.database.ratio,
+                                      db_target=snap.database.target_ratio, budget_seconds=budget)
+        if worker.mode == 'enforce' and snap.database.ratio > snap.database.target_ratio:
+            # In-place clears leave sparse leaves; only a dense rewrite returns those pages.
+            from .storage_reclaim import repack_payload_table
+            layout = await storage_worker(repack_payload_table, self.db_path, budget_seconds=min(2.0, budget),
+                                          reindex=True)
+            report['payload_layout'] = layout
+            report['progressed'] = bool(report.get('progressed') or layout.get('rows_repacked')
+                                        or layout.get('status') == 'reindexed')
+            report['can_continue'] = bool(report.get('can_continue') or layout.get('can_continue'))
+        if report.get('progressed') or report.get('mode') == 'observe':
+            logger.info('METABOLISM %s', _brief(report))
+        return report
+
+    async def metabolize(self, *, budget_seconds: float = 20.0, context: str = 'sleep') -> Dict[str, Any]:
+        """Run metabolism steps while research sleeps or waits for capacity."""
+        totals = {'steps': 0, 'progressed': False, 'context': context}
+        started = time.monotonic()
+        deadline = started + max(1.0, budget_seconds)
+        reclaim_until = started + max(1.0, budget_seconds) * (.6 if self.metabolism_config.get('llm_profile') else 1)
+        while time.monotonic() < reclaim_until and not self._background_stop.is_set():
+            snap = await self.snapshot(refresh=True)
+            if self._lock.locked() or not await self._metabolism_due(snap):
+                break
+            async with self._lock:
+                from .storage_reclaim import reclaim_pages
+                report = await self._metabolism_step(
+                    snap, budget_seconds=min(float(self.metabolism_config.get('step_budget_seconds', 4)),
+                                             max(1.0, reclaim_until - time.monotonic())))
+                freed = await storage_worker(reclaim_pages, self.db_path)
+                progressed = bool(report.get('progressed') or freed.get('pages_reclaimed'))
+                self.record_metabolism(progressed=progressed, source=context)
+                self._last_background_report = {'metabolism': report, 'page_reclaim': freed}
+                self.invalidate_snapshot()
+            totals['steps'] += 1
+            totals['progressed'] = totals['progressed'] or progressed
+            if not progressed and not report.get('can_continue'):
+                break
+        try:
+            distilled = await self.distill(budget_seconds=deadline - time.monotonic())
+        except Exception as exc:
+            logger.warning('DISTILL context=%s failed: %s', context, exc)
+            distilled = {}
+        if distilled.get('llm_calls') or distilled.get('fallback_digests'):
+            totals['steps'] += 1
+            totals['distill'] = distilled
+        return totals
 
     async def _database_compaction_step(self):
         from .lineage_storage import repack_step
@@ -638,8 +841,16 @@ class StorageGovernor:
         if step['status'] in ('complete','not_applicable'):
             archive=ArchiveStore(self.db_path.parent/'storage_archives'/'research.sqlite3',
                 int(self.db_config.get('archive_max_bytes',1024**3)))
-            report['payloads']=await storage_worker(pack_payloads,self.db_path,archive,
-                limit=max(1,int(self.db_config.get('cold_payload_batch_rows',400))),budget_seconds=4)
+            usage=await asyncio.to_thread(archive.usage)
+            stop=float(self.metabolism_config.get('archive_bulk_write_stop_ratio',.90))
+            if usage['ratio']>=stop:
+                # The archive has its own fixed budget; moving more raw text
+                # into it would only fail. Hot-side metabolism must free room.
+                report['payloads']={'status':'archive_full','can_continue':False,'turns_packed':0,
+                                    'diagnostics_packed':0,'archive_ratio':round(usage['ratio'],4)}
+            else:
+                report['payloads']=await storage_worker(pack_payloads,self.db_path,archive,
+                    limit=max(1,int(self.db_config.get('cold_payload_batch_rows',400))),budget_seconds=4)
             if not report['payloads']['can_continue']:
                 report['payload_layout']=await storage_worker(repack_payload_table,self.db_path)
         report['progressed']=(report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
@@ -699,9 +910,29 @@ class StorageGovernor:
             self._archive_retry_after = 0
             self._recovery_result = {'state': 'running', 'target_met': False}
             await self._save_archive_state()
-        if self._recovery_targets and all(not stores[name].needs_maintenance for name in self._recovery_targets):
+        if self._recovery_targets and all(stores[name].ratio <= stores[name].target_ratio
+                                          for name in self._recovery_targets):
             self._recovery_targets = []
             self._recovery_result = {'state': 'completed', 'target_met': True}
+            await self._save_archive_state()
+        # Hysteresis: a hold starts only above the maintenance watermark while
+        # the pipeline cannot reclaim; it ends once every store is back at or
+        # below the resume watermark (consolidation succeeded).
+        hold_before = self._metabolism_hold
+        if self.metabolism_config.get('admission_hold', True):
+            above = [name for name, s in stores.items() if s.needs_maintenance]
+            if not self._metabolism_hold and above and self._metabolism_blocks_admission():
+                self._metabolism_hold = True
+            elif self._metabolism_hold and all(
+                    s.ratio <= min(s.maintenance_ratio, float((self.db_config if name == 'database'
+                        else self.wiki_config).get('resume_write_ratio', .80)))
+                    for name, s in stores.items()):
+                self._metabolism_hold = False
+        else:
+            self._metabolism_hold = False
+        if self._metabolism_hold != hold_before:
+            logger.warning('STORAGE_METABOLISM_HOLD %s health=%s', 'engaged' if self._metabolism_hold
+                           else 'released', self.metabolism_health)
             await self._save_archive_state()
         self._last_snapshot = StorageSnapshot(
             database=database,
@@ -709,10 +940,14 @@ class StorageGovernor:
             checked_at=datetime.now(timezone.utc).isoformat(),
             recovery_targets=tuple(self._recovery_targets),
             resume_pending=tuple(self._resume_pending),
+            metabolism_hold=self._metabolism_hold,
         )
         snapshot = self._last_snapshot
         payload = snapshot.to_dict()
         payload["maintenance"] = self.last_maintenance
+        payload['archive'] = self._last_archive_report
+        payload['background'] = self._last_background_report
+        payload['metabolism'] = self.metabolism_health
         payload['operation'] = {
             'state': storage_capacity_state(self._last_snapshot, self.last_maintenance),
             'bulk_writes_paused': not self._last_snapshot.research_round_allowed,
@@ -886,7 +1121,7 @@ class StorageGovernor:
                         report['cache'] = {'files': cache_reports, 'reclaimed_bytes': max(0, cache_before-cache_after)}
                         snapshot = StorageSnapshot(snapshot.database,
                             self._watermark(cache_after, self.wiki_config, 1024**3), snapshot.checked_at,
-                            snapshot.recovery_targets)
+                            snapshot.recovery_targets, snapshot.resume_pending)
                     if include_recent != self._wiki_archive_recent:
                         # Previously skipped young hot copies become eligible
                         # under pressure; revisit the prefix on a policy change.
@@ -986,6 +1221,7 @@ class StorageGovernor:
             else:
                 self._archive_retry_after = 0
             self._last_archive_report = report
+            self.record_metabolism(progressed=progressed, error=report.get('error'), source='archive')
             self.invalidate_snapshot()
             logger.info('STORAGE_ARCHIVE %s', report)
         return report
@@ -1170,8 +1406,16 @@ class StorageGovernor:
                 self._feedback_retry_after[round_id] = time.monotonic()+3600
                 logger.warning('MEMORY_FEEDBACK_DEFERRED round=%s reason=%s',round_id,exc)
                 await self._rollback_owned_transaction()
+        credit = {}
+        try:
+            from .distiller import credit_outcomes
+            credit = await storage_worker(credit_outcomes, self.db_path, self.metabolism_config)
+        except Exception as exc:
+            logger.warning('INSIGHT_CREDIT_DEFERRED reason=%s', exc)
         report = await self.online_maintenance()
         report['memory_feedback_updated'] = feedback_updated
+        if any(credit.values()):
+            report['insight_credit'] = credit
         if learning is not None:
             report['learning'] = learning.get('memory')
         report["snapshot"] = (await self.snapshot(refresh=True)).to_dict()
@@ -1210,6 +1454,10 @@ class StorageGovernor:
                 report.update(before_bytes=before, after_bytes=after,
                               reclaimed_bytes=max(0, before-after),
                               elapsed_seconds=round(time.monotonic()-started, 3))
+                # Online maintenance runs after every round; keep the latest
+                # archive outcome visible instead of silently dropping it.
+                if self._last_archive_report:
+                    report.setdefault('archive', self._last_archive_report)
                 self.last_maintenance = report
                 self.invalidate_snapshot()
                 logger.info("STORAGE_MAINTENANCE %s", report)

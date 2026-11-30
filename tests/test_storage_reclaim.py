@@ -93,18 +93,55 @@ def test_payload_repack_resumes_short_batches_and_keeps_concurrent_changes(tmp_p
     conn.close()
 
 
-@pytest.mark.parametrize('dependency',['foreign_key','trigger'])
-def test_payload_repack_skips_tables_with_delete_side_effects(tmp_path,dependency):
+def test_payload_repack_skips_tables_with_delete_triggers(tmp_path):
     path=tmp_path/'protected.db';conn=_fragmented_payload_table(path)
-    if dependency=='foreign_key':
-        conn.executescript('''CREATE TABLE downstream(parent_id INTEGER REFERENCES research_stage_diagnostics(id) ON DELETE CASCADE);
-            INSERT INTO downstream VALUES(1);''')
-    else:
-        conn.executescript('''CREATE TABLE downstream(parent_id INTEGER);
-            CREATE TRIGGER payload_delete AFTER DELETE ON research_stage_diagnostics BEGIN
-                INSERT INTO downstream VALUES(old.id); END;''')
+    conn.executescript('''CREATE TABLE downstream(parent_id INTEGER);
+        CREATE TRIGGER payload_delete AFTER DELETE ON research_stage_diagnostics BEGIN
+            INSERT INTO downstream VALUES(old.id); END;''')
     before=conn.execute('SELECT * FROM research_stage_diagnostics ORDER BY id').fetchall()
     assert repack_payload_table(path)['status']=='dense'
     assert conn.execute('SELECT * FROM research_stage_diagnostics ORDER BY id').fetchall()==before
-    assert conn.execute('SELECT count(*) FROM downstream').fetchone()[0]==(dependency=='foreign_key')
+    assert conn.execute('SELECT count(*) FROM downstream').fetchone()[0]==0
+    conn.close()
+
+
+def test_payload_repack_never_cascades_into_inbound_foreign_keys(tmp_path):
+    path=tmp_path/'fk.db';conn=_fragmented_payload_table(path)
+    conn.executescript('''PRAGMA foreign_keys=ON;
+        CREATE TABLE downstream(parent_id INTEGER REFERENCES research_stage_diagnostics(id) ON DELETE CASCADE);
+        INSERT INTO downstream VALUES(1),(1990);''')
+    before=conn.execute('SELECT * FROM research_stage_diagnostics ORDER BY id').fetchall()
+    assert repack_payload_table(path)['status']=='repacked'
+    assert conn.execute('SELECT * FROM research_stage_diagnostics ORDER BY id').fetchall()==before
+    assert conn.execute('SELECT parent_id FROM downstream ORDER BY 1').fetchall()==[(1,),(1990,)]
+    assert conn.execute('PRAGMA foreign_key_check').fetchone() is None
+    conn.close()
+
+
+def test_text_key_documents_keep_rowids_links_and_shrink(tmp_path):
+    path=tmp_path/'docs.db'
+    conn=sqlite3.connect(path)
+    conn.executescript('''PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        CREATE TABLE documents(id TEXT PRIMARY KEY,url TEXT,content TEXT);
+        CREATE UNIQUE INDEX ux_documents_url ON documents(url);
+        CREATE TABLE lineage_document_id(k INTEGER PRIMARY KEY,value TEXT NOT NULL UNIQUE,
+            FOREIGN KEY(value) REFERENCES documents(id) ON DELETE CASCADE);''')
+    conn.executemany('INSERT INTO documents VALUES(?,?,?)',
+                     [(f'doc_{i:012x}',f'https://example.com/{i*7919%3001}/{"p"*400}{i}','x'*1500) for i in range(3000)])
+    conn.execute('INSERT INTO lineage_document_id(value) SELECT id FROM documents WHERE rowid%100=0')
+    conn.execute("UPDATE documents SET content='' WHERE rowid%10<>0")
+    conn.execute('DELETE FROM documents WHERE rowid%7=3 AND rowid%100<>0')
+    conn.commit()
+    before=conn.execute('SELECT rowid,* FROM documents ORDER BY rowid').fetchall()
+    links=conn.execute('SELECT * FROM lineage_document_id').fetchall()
+    pages=conn.execute("SELECT sum(pgsize) FROM dbstat WHERE name='documents'").fetchone()[0]
+    while repack_payload_table(path,batch_rows=400,reindex=True)['status']!='dense':
+        pass
+    assert conn.execute('SELECT rowid,* FROM documents ORDER BY rowid').fetchall()==before
+    assert conn.execute('SELECT * FROM lineage_document_id').fetchall()==links
+    assert conn.execute("SELECT sum(pgsize) FROM dbstat WHERE name='documents'").fetchone()[0]<pages*.65
+    size,unused=conn.execute("SELECT sum(pgsize),sum(unused) FROM dbstat WHERE name='ux_documents_url'").fetchone()
+    assert unused<size*.2 and conn.execute("SELECT 1 FROM payload_repack_progress WHERE table_name='index:*'").fetchone()
+    assert conn.execute('PRAGMA integrity_check').fetchone()==('ok',)
+    assert reclaim_pages(path,limit=100000)['pages_reclaimed']>0
     conn.close()

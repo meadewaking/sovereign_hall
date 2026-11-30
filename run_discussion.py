@@ -6190,8 +6190,9 @@ async def await_storage_capacity(governor, pause_seconds=60, *, portfolio_mainte
                 print('\n✅ 存储限制已解除，自动恢复研究')
             return snapshot
         paused = True
-        maintenance = governor.last_maintenance
-        archive = maintenance.get('archive', {})
+        maintenance = dict(governor.last_maintenance or {})
+        archive = getattr(governor, 'last_archive', None) or maintenance.get('archive', {}) or {}
+        maintenance['archive'] = archive
         notice_key = (storage_capacity_state(snapshot, maintenance),
                       snapshot.database.bulk_writes_allowed, snapshot.knowledge.bulk_writes_allowed,
                       maintenance.get('error'), archive.get('error'))
@@ -6207,10 +6208,28 @@ async def await_storage_capacity(governor, pause_seconds=60, *, portfolio_mainte
             delay = min(delay, max(.01, float(archive['retry_after_seconds'])))
         if snapshot.recovery_targets and (archive.get('can_continue') or archive.get('progressed')):
             delay = min(delay, 5)
-        if portfolio_maintenance is None:
-            await asyncio.sleep(max(.01, delay))
-        else:
-            await portfolio_maintenance.sleep(max(.01, delay), context="storage_capacity_wait")
+        await sleep_with_metabolism(governor, max(.01, delay), context="storage_capacity_wait",
+                                    portfolio_maintenance=portfolio_maintenance)
+
+
+async def sleep_with_metabolism(governor, seconds, *, context, portfolio_maintenance=None):
+    """Spend idle time digesting storage first, then sleep whatever remains."""
+    metabolize = getattr(governor, 'metabolize', None)
+    if metabolize is not None and seconds >= 5:
+        started = time.monotonic()
+        work = metabolize(budget_seconds=min(120.0, seconds * .8), context=context)
+        try:
+            report = await (portfolio_maintenance.during(work, context=f"sleep_metabolism:{context}")
+                            if portfolio_maintenance is not None else work)
+            if report.get('steps'):
+                logger.info('SLEEP_METABOLISM context=%s %s', context, report)
+        except Exception as exc:
+            logger.warning('SLEEP_METABOLISM context=%s failed: %s', context, exc)
+        seconds = max(0.0, seconds - (time.monotonic() - started))
+    if portfolio_maintenance is None:
+        await asyncio.sleep(seconds)
+    else:
+        await portfolio_maintenance.sleep(seconds, context=context)
 
 
 async def start_research_round_when_ready(coordinator, portfolio_maintenance, *, pause_seconds=5, **fields):
@@ -6451,6 +6470,12 @@ async def _main(resources):
     vector_db.set_database_service(db_service)
     storage_governor = StorageGovernor(db_service, vector_db.knowledge.store)
     resources.push_async_callback(storage_governor.close)
+    # Sleep-time distillation shares the research token counter and daily cap.
+    research_llm = getattr(llm, "research", llm)
+    storage_governor.configure_distiller(
+        token_stats=getattr(research_llm, "token_stats", None),
+        budget_ok=lambda: not daily_budget.exceeded(llm.get_stats().get("total_tokens", 0)),
+    )
     initial_storage = await storage_governor.initialize()
     logger.info("Storage governor initialized: %s", initial_storage.to_dict())
     market_data = get_market_data()
@@ -6674,6 +6699,8 @@ async def _main(resources):
                 research_memory_prompt = await portfolio_maintenance.during(asyncio.wait_for(
                     learning_engine.generate_research_memory_prompt(base_topic), timeout=120
                 ), context="active_research")
+                from sovereign_hall.services.distiller import record_insight_exposure
+                await asyncio.to_thread(record_insight_exposure, db_path, active_round_id, research_memory_prompt)
                 logger.info(f"[diag] generate_lessons_prompt done in {(datetime.now()-t0).total_seconds():.1f}s")
 
                 t0 = datetime.now()
@@ -7602,7 +7629,8 @@ async def _main(resources):
                         empty_rounds,
                         long_pause,
                     )
-                    await portfolio_maintenance.sleep(long_pause, context="empty_round_backoff")
+                    await sleep_with_metabolism(storage_governor, long_pause, context="empty_round_backoff",
+                                                portfolio_maintenance=portfolio_maintenance)
                 else:
                     wait_time = min(10, 2 ** (empty_rounds - 1))
                     print(

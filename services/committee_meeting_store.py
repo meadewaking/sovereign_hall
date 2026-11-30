@@ -147,7 +147,8 @@ class CommitteeMeetingStore:
         parsed_output: Any = {}
         token_usage: Any = {}
         try:
-            parsed_output = json.loads(str(row[10] or "{}"))
+            from .compressed_json import unpack_text
+            parsed_output = json.loads(str(unpack_text(row[10]) or "{}"))
         except (TypeError, ValueError, json.JSONDecodeError):
             parsed_output = {}
         if str(row[11] or "") in {"schema_invalid", "parser_error"} or (

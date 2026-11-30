@@ -11,7 +11,7 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
-from .storage_archive import ArchiveStore, canonical_bytes, content_hash
+from .storage_archive import ArchiveForgotten, ArchiveStore, canonical_bytes, content_hash
 
 POLICY_VERSION = "lossless_memory_v1"
 
@@ -35,7 +35,14 @@ def tables(conn) -> set[str]:
 def rows(conn, table: str, where: str, params=()) -> list[dict]:
     if table not in tables(conn):
         return []
-    return [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE {where}", params)]
+    found = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE {where}", params)]
+    if table == "committee_turns":
+        # Metabolism stores old parsed outputs packed; snapshots keep the original text.
+        from .compressed_json import unpack_text
+        for row in found:
+            if "parsed_output_json" in row:
+                row["parsed_output_json"] = unpack_text(row["parsed_output_json"])
+    return found
 
 
 def round_snapshot(conn, round_id: str, max_documents: int = 500) -> dict:
@@ -85,7 +92,10 @@ def round_snapshot(conn, round_id: str, max_documents: int = 500) -> dict:
                         (kind, str(row["id"])),
                     ).fetchone()
                     if locator:
-                        original = ArchiveStore.read(json.loads(locator[0]))
+                        try:
+                            original = ArchiveStore.read(json.loads(locator[0]))
+                        except ArchiveForgotten:
+                            continue  # raw text was forgotten after distillation
                         row[field] = original.get(field)
                         if kind == "document":
                             row["embedding"] = original.get("embedding")
@@ -259,6 +269,24 @@ class ResearchCompactor:
         finally:
             conn.close()
 
+    def _restore_cleared_bodies(self, round_id, snapshot):
+        """A re-archived round keeps bodies the hot store has since cleared."""
+        cleared = {str(d["id"]): d for d in snapshot["documents"]
+                   if d.get("content") == "" and d.get("content_hash")}
+        for revision in reversed(self.archive.revisions("round", round_id)) if cleared else ():
+            try:
+                old = ArchiveStore.read({"archive_path": str(self.archive.path), "kind": "round",
+                                         "key": round_id, "revision": revision})
+            except ArchiveForgotten:
+                continue
+            for doc in old.get("documents", ()):
+                row = cleared.get(str(doc.get("id")))
+                if row is not None and doc.get("content") and doc.get("content_hash") == row["content_hash"]:
+                    row["content"] = doc["content"]
+                    del cleared[str(doc["id"])]
+            if not cleared:
+                break
+
     async def process_round(self, round_id: str, *, evict_hot: bool = False,
                             completed_before: str | None = None) -> dict:
         self.policy_version = POLICY_VERSION + (":evict" if evict_hot else ":archive")
@@ -268,6 +296,7 @@ class ResearchCompactor:
             snapshot = await asyncio.to_thread(self._snapshot, round_id)
             if completed_before and utc_time(snapshot["round"]["completed_at"]) >= completed_before:
                 raise ValueError("Round no longer meets the planned age threshold")
+            await asyncio.to_thread(self._restore_cleared_bodies, round_id, snapshot)
             memory = build_memory(snapshot)
             locator = await asyncio.to_thread(self.archive.put, "round", round_id, snapshot)
             await self._job("round", round_id, "archive_verified", locator)
@@ -444,6 +473,8 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
         sql += " ORDER BY available_at DESC LIMIT 1000"
         async with conn.execute(sql, (cutoff, query, *terms)) as cur:
             candidates = await cur.fetchall()
+        from .distiller import retrieve_insights
+        insights = await retrieve_insights(conn, query, terms, cutoff, limit=max(0, limit) + 2)
     ranked, seen = [], set()
     for round_id, available, topic, payload in candidates:
         if round_id in seen:
@@ -458,11 +489,22 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
     lines = ["【可追溯历史记忆：旧观点须重新验证；归档原文可按 round_id 回读】",
              "价格验证只评价当时动作下的价格路径；HOLD错失上涨不证伪看多论点；历史生成文字中的‘已验证事实’仍是待核验旧观点。"]
     header_lines = len(lines)
+    if insights:
+        # Bounded share of the budget; IDs let the runner credit outcomes.
+        lines.append("【提炼规律（历史验证 helpful/harmful，需重新验证）】")
+        for text in insights:
+            if len('\n'.join(lines)) + len(text) + 1 <= max_chars // 4 + 200:
+                lines.append(text)
+        if len(lines) == header_lines + 1:
+            lines.pop()
     from .prediction_feedback import format_prediction_feedback
     selected = []
     for _, _, memory in ranked[:max(0, limit)]:
         if memory.get('schema_version') == 2:
-            memory = (await asyncio.to_thread(ArchiveStore.read, memory['locator']))['memory']
+            try:
+                memory = (await asyncio.to_thread(ArchiveStore.read, memory['locator']))['memory']
+            except ArchiveForgotten:
+                continue
         selected.append(memory)
     execution_cards, prediction_status = await _execution_feedback(source_uri, selected, cutoff)
     predictions = {}
@@ -493,7 +535,12 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
                 lines.append(text)
                 heading = ""
     from .bounded_memory import retrieve_units
-    for unit in await retrieve_units(db_path, query, cutoff, limit=max(0, limit)):
+    from .metabolism import record_memory_access
+    units = await retrieve_units(db_path, query, cutoff, limit=max(0, limit))
+    await asyncio.to_thread(record_memory_access, db_path,
+                            [m.get('round_id') for m in selected]
+                            + [(u.get('source') or {}).get('round_id') for u in units])
+    for unit in units:
         value = unit['value']
         text = (f"历史{unit['layer']}记忆（历史生成观点，未核验）: {value.get('text') or ''} | "
                 f"来源轮次={unit['source']['round_id']} | 可获得时间={unit['available_at']}")
