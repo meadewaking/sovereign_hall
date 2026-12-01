@@ -64,6 +64,35 @@ def test_pack_text_roundtrip_and_passthrough():
     assert unpack_text(b'other-bytes') == b'other-bytes'
 
 
+async def test_offline_meeting_pack_preserves_readers_and_honors_closed_parent(tmp_path, monkeypatch, capsys):
+    from sovereign_hall.scripts.pack_research_transcripts import pack_history
+    from sovereign_hall.services import db_inspector
+    from sovereign_hall.services.database import DatabaseService
+    path = tmp_path/'primary.db'
+    db = DatabaseService(str(path))
+    await db._init_db()
+    await db.close()
+    with sqlite3.connect(path) as conn:
+        for ident, completed, status in [('old', OLD, 'completed'), ('new', NEW, 'completed'), ('live', None, 'running')]:
+            conn.execute('''INSERT INTO research_rounds(id,base_topic,research_objective,status,current_stage,
+                started_at,updated_at,completed_at) VALUES (?,'银行','讨论',?,'stage',?,?,?)''', (ident,status,OLD,OLD,completed))
+            conn.execute('INSERT INTO meetings(id,discussion,vote_details,action_items,round_id) VALUES (?,?,?,?,?)',
+                (ident,'原文和百分比 4.8%\n'*120, _parsed(1), _parsed(2), ident))
+    before = await db.get_meetings()
+    await db.close()
+    assert pack_history(path)['meetings'] == 1
+    report = pack_history(path, apply=True)
+    assert report['fields'] == 3 and report['main_bytes'] > 0
+    with sqlite3.connect(path) as conn:
+        assert dict(conn.execute('SELECT id, typeof(discussion) FROM meetings')) == {'live':'text','new':'text','old':'blob'}
+    assert not pack_history(path, apply=True)['applied']
+    assert await db.get_meetings() == before
+    await db.close()
+    monkeypatch.setattr(db_inspector, 'DB_FILE', str(path))
+    db_inspector.show_meetings()
+    assert '原文和百分比 4.8%' in capsys.readouterr().out
+
+
 def test_enforce_packs_only_old_closed_evicted_turns_losslessly(tmp_path):
     path = tmp_path / 'hot.db'
     conn = _db(path, [

@@ -274,7 +274,10 @@ def show_meetings(limit: int = 10, offset: int = 0):
             print("  ⚠️ 没有找到会议表")
             return
 
-        table = tables[0]
+        table = next((name for name in ('meetings', 'meeting_minutes') if name in tables), None)
+        if table is None:
+            print("  没有找到会议纪要表")
+            return
 
         c.execute(f"SELECT COUNT(*) FROM {table}")
         total = c.fetchone()[0]
@@ -284,11 +287,14 @@ def show_meetings(limit: int = 10, offset: int = 0):
         columns = [d[0] for d in c.description]
 
         # 根据实际表结构选择列
-        col_decision = 'decision'
-        col_discussion = 'rationale' if 'rationale' in columns else 'key_concerns'
+        col_id = 'meeting_id' if 'meeting_id' in columns else 'id'
+        col_discussion = next((name for name in ('discussion', 'rationale', 'key_concerns') if name in columns), None)
+        if col_discussion is None:
+            print("  会议表缺少讨论字段")
+            return
 
         c.execute(f"""
-            SELECT meeting_id, proposal_id, {col_decision}, substr({col_discussion}, 1, 100) as disc
+            SELECT {col_id}, proposal_id, decision, {col_discussion}
             FROM {table}
             ORDER BY created_at DESC
             LIMIT ? OFFSET ?
@@ -304,10 +310,14 @@ def show_meetings(limit: int = 10, offset: int = 0):
         print(f"🏛️ 会议列表 (显示 {offset}-{min(offset+limit, total)}/{total} 条)")
         print(f"{'='*60}")
 
-        for row in c.fetchall():
+        if __package__:
+            from .compressed_json import unpack_text
+        else:  # Direct invocation of services/db_inspector.py.
+            from compressed_json import unpack_text
+        for row in rows:
             print(f"\n  会议ID: {row[0][:16]}...")
             print(f"  提案: {row[1]} | 裁决: {row[2]}")
-            print(f"  讨论: {row[3]}...")
+            print(f"  讨论: {(unpack_text(row[3]) or '')[:100]}...")
 
         print(f"\n{'='*60}\n")
 

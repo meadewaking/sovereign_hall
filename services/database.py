@@ -1135,13 +1135,17 @@ class DatabaseService:
 
     async def get_meetings(self, limit: int = 100) -> List[Dict]:
         """获取会议纪要列表"""
+        from .compressed_json import unpack_text
         conn = await self._get_connection()
         async with conn.execute(
             "SELECT * FROM meetings ORDER BY created_at DESC LIMIT ?",
             (limit,)
         ) as cursor:
-            rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
+            rows = [dict(row) for row in await cursor.fetchall()]
+        for row in rows:
+            for field in ('discussion', 'vote_details', 'action_items'):
+                row[field] = unpack_text(row[field])
+        return rows
 
     async def count_meetings(self) -> int:
         """统计会议数量"""

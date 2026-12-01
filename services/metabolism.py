@@ -463,7 +463,7 @@ class MetabolismWorker:
             # Legacy duplicate of the committee record; decision/vote_details stay.
             for meeting_id, text in conn.execute(
                     f'''SELECT id,discussion FROM meetings WHERE rowid IN ({",".join("?" for _ in meeting_rows)})
-                    AND round_id=? AND {size}(discussion)>=?''', (*meeting_rows, round_id, minimum)):
+                    AND round_id=? AND typeof(discussion)='text' AND {size}(discussion)>=?''', (*meeting_rows, round_id, minimum)):
                 if text.startswith('[metabolized '):
                     continue
                 marker = compact_text_marker(text)

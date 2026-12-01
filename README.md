@@ -10,6 +10,8 @@ Sovereign Hall 模拟一个买方投研机构：自动选择议题、检索资�
 
 日常入口会在恢复研究前检查旧预测和记忆。需要修订时，程序先将一致性备份写入 `data/storage_backups/`，再在同一个事务中保存变更及其依据。可用 `python scripts/repair_research_history.py` 只读查看计划，或在维护窗口加 `--apply` 独立执行。按表汇总见命令输出，逐条记录见 `research_integrity_repairs`。人工复核过的历史修订可以用原记录键和修订时间追溯。
 
+若存储容量阻塞新轮次，`python scripts/pack_research_transcripts.py` 可预览旧会议文本的无损压缩空间。维护窗口加 `--apply --backup-dir <备份目录>` 会先备份，再逐字段校验还原结果、压缩文本并回收 SQLite 空间。读取会议纪要可用 `DatabaseService.get_meetings()`。
+
 ## 产品目标与边界
 
 系统的主循环是：持续联网检索新资料，结合数据库中的旧结论、预测期限和真实验证结果，由多 agent 独立分析、交叉质疑、反事实修正并投票，最后把资料、提案、会议、结论、预测、模拟交易和反思写回数据库。下一次讨论必须把这些历史结果作为“待重新验证的先验”带回讨论，而不是把旧结论当成当前事实。
