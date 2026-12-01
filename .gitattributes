@@ -1,0 +1,2 @@
+# Annual exchange notices are receipts. Their SHA-256 covers every byte.
+services/calendar_data/*.html binary
