@@ -101,8 +101,11 @@ class DecisionRecorder:
         round_id: str | None = None,
         decision_id: str | None = None,
         defer_quote_until_execution: bool = False,
+        target_unit: str = 'percentage_points',
     ) -> str:
         """记录一次决策，必要时先保存无价格、待执行行情锚定的预测。"""
+        if target_unit not in ('percentage_points', 'fraction', 'price'):
+            raise ValueError('unsupported prediction barrier unit')
         await self._ensure_tables()
 
         from .market_data import get_market_data
@@ -137,6 +140,7 @@ class DecisionRecorder:
                 confidence=confidence,
                 target_price=float(target_price or 0),
                 stop_loss=float(stop_loss or 0),
+                target_unit=target_unit,
                 discussion_context=discussion_context,
                 expected_days=expected_days,
                 round_id=round_id,
@@ -154,11 +158,12 @@ class DecisionRecorder:
         if not quote_source or not quote_fetched_at:
             raise ValueError(f"{ticker} 行情缺少source/fetched_at，拒绝记录不可审计决策")
 
-        target_price, stop_loss = self._normalize_price_targets(
+        target_price, stop_loss = normalize_prediction_price_targets(
             decision=decision,
             entry_price=float(current_price),
             target_price=float(target_price or 0),
             stop_loss=float(stop_loss or 0),
+            unit=target_unit,
         )
         expected_days = self.normalize_expected_days(expected_days, discussion_context)
 
@@ -195,8 +200,8 @@ class DecisionRecorder:
                     confidence, predicted_at, expected_days,
                     discussion_context, status, result, accuracy_score,
                     created_at, entry_date, quote_source, quote_fetched_at,
-                    round_id, decision_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    round_id, decision_id, target_unit
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'price')
             """, (
                 record.id,
                 record.ticker,
@@ -282,6 +287,7 @@ class DecisionRecorder:
         expected_days: int,
         round_id: str,
         decision_id: str,
+        target_unit: str,
     ) -> str:
         """Persist prediction lineage without inventing a closed-market price."""
         expected_days = self.normalize_expected_days(
@@ -311,10 +317,10 @@ class DecisionRecorder:
                     confidence, predicted_at, expected_days,
                     discussion_context, status, result, accuracy_score,
                     created_at, entry_date, quote_source, quote_fetched_at,
-                    round_id, decision_id
+                    round_id, decision_id, target_unit
                 ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?,
                           'awaiting_entry_quote', 'unknown', 0.0, ?, NULL,
-                          NULL, NULL, ?, ?)
+                          NULL, NULL, ?, ?, ?)
                 """,
                 (
                     prediction_id,
@@ -329,6 +335,7 @@ class DecisionRecorder:
                     now,
                     round_id,
                     decision_id,
+                    target_unit,
                 ),
             )
             await db.commit()
@@ -418,10 +425,10 @@ class DecisionRecorder:
                             direction, confidence, predicted_at, expected_days,
                             discussion_context, status, result, accuracy_score,
                             created_at, entry_date, quote_source,
-                            quote_fetched_at, round_id, decision_id
+                            quote_fetched_at, round_id, decision_id, target_unit
                         ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?,
                                   'awaiting_entry_quote', 'unknown', 0.0, ?,
-                                  NULL, NULL, NULL, ?, ?)
+                                  NULL, NULL, NULL, ?, ?, 'percentage_points')
                         """,
                         (
                             prediction_id,
@@ -664,21 +671,6 @@ class DecisionRecorder:
                 raise
         return summary
 
-    def _normalize_price_targets(
-        self,
-        decision: str,
-        entry_price: float,
-        target_price: float,
-        stop_loss: float,
-    ) -> tuple[float, float]:
-        """Convert percent-style targets into absolute prices when needed."""
-        return normalize_prediction_price_targets(
-            decision=decision,
-            entry_price=entry_price,
-            target_price=target_price,
-            stop_loss=stop_loss,
-        )
-
     async def get_pending_decisions(self, limit: int = 100) -> List[Dict]:
         """获取待验证的决策列表"""
         async with aiosqlite.connect(self.db_path) as db:
@@ -747,10 +739,11 @@ class DecisionRecorder:
                     SUM(CASE WHEN result = 'correct' THEN 1 ELSE 0 END) as correct,
                     SUM(CASE WHEN result = 'partial' THEN 1 ELSE 0 END) as partial,
                     SUM(CASE WHEN result = 'wrong' THEN 1 ELSE 0 END) as wrong,
-                    AVG(accuracy_score) as avg_accuracy
+                    AVG(accuracy_score) as avg_accuracy,
+                    SUM(CASE WHEN result = 'no_hit' THEN 1 ELSE 0 END) as no_hit
                 FROM price_predictions
                 WHERE status = 'validated'
-                AND result IN ('correct', 'partial', 'wrong')
+                AND result IN ('correct', 'partial', 'wrong', 'no_hit')
             """) as cursor:
                 row = await cursor.fetchone()
                 if not row or row[0] == 0:
@@ -759,11 +752,12 @@ class DecisionRecorder:
                         "correct": 0,
                         "partial": 0,
                         "wrong": 0,
+                        "no_hit": 0,
                         "accuracy": 0.0,
                         "avg_accuracy": 0.0,
                     }
 
-                total, correct, partial, wrong, avg_accuracy = row
+                total, correct, partial, wrong, avg_accuracy, no_hit = row
                 accuracy = (correct + partial * 0.5) / total if total > 0 else 0
 
                 return {
@@ -771,6 +765,7 @@ class DecisionRecorder:
                     "correct": correct or 0,
                     "partial": partial or 0,
                     "wrong": wrong or 0,
+                    "no_hit": no_hit or 0,
                     "accuracy": accuracy,
                     "avg_accuracy": avg_accuracy or 0,
                 }
@@ -851,6 +846,8 @@ class DecisionRecorder:
             return {"error": "prediction_window_not_matured"}
 
         decision = record['direction']
+        if decision not in ('buy', 'long', 'sell', 'short', 'hold', 'neutral', 'watch'):
+            return {'error': 'invalid_prediction_direction'}
         target = record['target_price']
         stop = record['stop_loss']
         entry = record.get('current_price')
@@ -869,7 +866,7 @@ class DecisionRecorder:
         max_price = None
         min_price = None
 
-        history = getattr(market, "get_unadjusted_ohlc", market.get_ohlc)
+        history = getattr(market, 'get_unadjusted_ohlc', None) or market.get_ohlc
         raw_bars = await history(record['ticker'], window_start, window_end)
         if any(bar.get("adjustment", "raw") != "raw" for bar in (raw_bars or [])):
             return {"error": "prediction_anchor_adjustment_mismatch"}
@@ -878,6 +875,13 @@ class DecisionRecorder:
         calendar = await market.get_trading_calendar(window_start, window_end)
         if not calendar:
             return {"error": "prediction_window_calendar_unavailable"}
+        if any(item.get('inference_rule') in ('observed_open_only', 'no_observation_no_inference') for item in calendar):
+            # A gap in an index tape cannot certify a closure before a hit or expiry.
+            known_dates = {item['trade_date'] for item in calendar}
+            for offset in range((window_end.date() - window_start.date()).days + 1):
+                day = window_start.date() + timedelta(days=offset)
+                if day.weekday() < 5 and day.isoformat() not in known_dates:
+                    return {'error': 'prediction_window_calendar_unavailable'}
         # Daily bars cannot resolve which part of an intraday boundary crossed a
         # barrier. Full pre-entry/post-expiry sessions must never enter feedback.
         bars = []
@@ -890,6 +894,10 @@ class DecisionRecorder:
                 closed = datetime.combine(day, time(15))
                 if closed <= window_start or opened >= window_end:
                     continue
+                if not all(math.isfinite(float(bar[key])) and float(bar[key]) > 0 for key in ('open', 'high', 'low', 'close')):
+                    return {"error": "invalid_prediction_window_bar"}
+                if not (bar['low'] <= min(bar['open'], bar['close']) <= max(bar['open'], bar['close']) <= bar['high']):
+                    return {"error": "invalid_prediction_window_bar"}
                 if opened < window_start:
                     ambiguous_start |= (float(bar['high']) >= max(target, stop)
                                         or float(bar['low']) <= min(target, stop))
@@ -897,8 +905,6 @@ class DecisionRecorder:
                 if closed > window_end:
                     ambiguous_end = True
                     continue
-                if not all(math.isfinite(float(bar[key])) and float(bar[key]) > 0 for key in ('open', 'high', 'low', 'close')):
-                    return {"error": "invalid_prediction_window_bar"}
                 bars.append(bar)
         except (ValueError, TypeError, KeyError):
             return {"error": "invalid_prediction_window_bar"}
@@ -922,6 +928,9 @@ class DecisionRecorder:
             max_price = max(bar["high"] for bar in bars)
             min_price = min(bar["low"] for bar in bars)
             for bar in bars:
+                if (decision in ('buy', 'long', 'sell', 'short')
+                        and bar['low'] <= min(stop, target) and bar['high'] >= max(stop, target)):
+                    return {'error': 'prediction_same_bar_ambiguous'}
                 if decision in ("buy", "long"):
                     if bar["low"] <= stop:
                         result = "wrong"
@@ -993,41 +1002,20 @@ class DecisionRecorder:
             and item.get('is_open') and time(9, 30) < window_end.time() < time(15)
             for item in calendar
         )
-        if hit_date is None and (ambiguous_end or bars[-1]['date'] != max(expected_dates)):
+        if hit_date is None and ambiguous_end:
             return {"error": "prediction_expiry_evidence_incomplete"}
+        if hit_date is None and bars[-1]['date'] != max(expected_dates):
+            return {"error": "prediction_window_incomplete"}
         validation_window = {
-            "version": "feedback_session_window_v2",
+            "version": "feedback_session_window_v3",
             "start": window_start.isoformat(), "end": window_end.isoformat(),
             "endpoint_date": evidence_end,
             "bars": [bar for bar in bars if bar['date'] <= evidence_end],
             "calendar": calendar,
         }
 
-        if result == "unknown" and decision in ("buy", "long"):
-            if current_price >= target:
-                result = "correct"
-                accuracy = 1.0
-            elif current_price <= stop:
-                result = "wrong"
-                accuracy = 0.0
-            elif current_price > entry * 1.02:
-                result = "partial"
-                accuracy = 0.5
-            else:
-                profit_pct = (current_price - entry) / entry
-                accuracy = max(0.0, min(1.0, profit_pct / 0.1))
-
-        # 卖出/做空
-        elif result == "unknown" and decision in ("sell", "short"):
-            if current_price <= target:
-                result = "correct"
-                accuracy = 1.0
-            elif current_price >= stop:
-                result = "wrong"
-                accuracy = 0.0
-            else:
-                profit_pct = (entry - current_price) / entry
-                accuracy = max(0.0, min(1.0, profit_pct / 0.1))
+        if result == "unknown" and decision in ("buy", "long", "sell", "short"):
+            result, hit_type, accuracy = 'no_hit', 'expired_no_barrier', 0.0
         elif result == "unknown" and decision in ("hold", "neutral", "watch"):
             price_change = (current_price - entry) / entry
             if price_change >= self.HOLD_NEUTRAL_BAND:
@@ -1064,7 +1052,8 @@ class DecisionRecorder:
                     max_price_reached = ?,
                     min_price_reached = ?,
                     actual_return = ?
-                WHERE id = ? AND status = 'pending'
+                WHERE id = ? AND status = 'pending' AND target_price IS ? AND stop_loss IS ?
+                  AND current_price IS ? AND entry_date IS ? AND predicted_at IS ? AND expected_days IS ?
             """, (
                 result,
                 accuracy,
@@ -1075,12 +1064,14 @@ class DecisionRecorder:
                 max_price,
                 min_price,
                 actual_return,
-                record_id,
+                record_id, target, stop, entry, record['entry_date'], record['predicted_at'], record['expected_days'],
             ))
             if not cursor.rowcount:
-                async with db.execute("SELECT result, accuracy_score, actual_return FROM price_predictions WHERE id = ?", (record_id,)) as existing:
+                async with db.execute("SELECT result, accuracy_score, actual_return, status FROM price_predictions WHERE id = ?", (record_id,)) as existing:
                     prior = await existing.fetchone()
                 await db.rollback()
+                if not prior or prior[3] == 'pending':
+                    return {'error': 'prediction_contract_changed'}
                 return {"result": prior[0], "accuracy": prior[1], "actual_return": prior[2], "unchanged": True}
             if record.get('round_id'):
                 async with db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='round_events'") as probe:
@@ -1105,7 +1096,7 @@ class DecisionRecorder:
             "validation_window": validation_window,
         }
 
-    async def validate_pending(self, max_count: int = 50) -> Dict:
+    async def validate_pending(self, max_count: int = 50, *, ticker: str | None = None) -> Dict:
         """批量验证待验证的决策"""
         await self._ensure_tables()
         revisions = {}
@@ -1122,9 +1113,10 @@ class DecisionRecorder:
                        a.attempt_count,a.next_attempt_at,a.source_revision
                 FROM price_predictions p LEFT JOIN prediction_validation_attempts a ON a.prediction_id=p.id
                 WHERE p.status = 'pending'
+                AND (? IS NULL OR p.ticker=?)
                 AND datetime(MAX(p.predicted_at, COALESCE(p.entry_date, p.predicted_at)), '+' || COALESCE(p.expected_days, 30) || ' days') <= datetime('now', 'localtime')
                 ORDER BY COALESCE(a.last_attempt_at,''),p.predicted_at,p.id
-            """) as cursor:
+            """, (ticker, ticker)) as cursor:
                 now = datetime.now()
                 candidates = []
                 for row in await cursor.fetchall():
@@ -1148,12 +1140,19 @@ class DecisionRecorder:
             results.append(result)
             attempt = int(row['attempt_count'] or 0) + 1
             error = result.get('error')
-            permanent = error in {'invalid_prediction_window', 'invalid_prediction_anchor'}
+            permanent = error in {'invalid_prediction_window', 'invalid_prediction_anchor',
+                                  'invalid_prediction_direction', 'prediction_entry_session_ambiguous',
+                                  'prediction_expiry_evidence_incomplete', 'prediction_same_bar_ambiguous'}
             disposition = ('unjudgeable' if permanent else 'retry_wait') if error else 'validated'
             delay = (86400 if 'ambiguous' in str(error) or 'expiry_evidence' in str(error)
                      else min(21600, 60 * 2 ** min(attempt - 1, 9)))
-            next_at = (datetime.now() + timedelta(seconds=delay)).isoformat() if error else None
+            next_at = (datetime.now() + timedelta(seconds=delay)).isoformat() if error and not permanent else None
             async with aiosqlite.connect(self.db_path) as db:
+                await db.execute('BEGIN IMMEDIATE')
+                status = await (await db.execute('SELECT status FROM price_predictions WHERE id=?', (record_id,))).fetchone()
+                if not status or (error and status[0] != 'pending') or (not error and status[0] != 'validated'):
+                    await db.rollback()
+                    continue
                 await db.execute("""INSERT INTO prediction_validation_attempts
                     (prediction_id,attempt_count,last_attempt_at,last_error,next_attempt_at,disposition,source_revision)
                     VALUES (?,?,?,?,?,?,?) ON CONFLICT(prediction_id) DO UPDATE SET
@@ -1163,11 +1162,11 @@ class DecisionRecorder:
                     (record_id,attempt,datetime.now().isoformat(),error,next_at,disposition,
                      int(revisions.get(row['ticker'], 0))))
                 if permanent:
-                    await db.execute("UPDATE price_predictions SET status='unjudgeable',result='unknown' "
+                    await db.execute("UPDATE price_predictions SET status='unjudgeable',result='unknown',accuracy_score=NULL "
                                      "WHERE id=? AND status='pending'", (record_id,))
                 await db.commit()
 
-        terminal_results = {"correct", "partial", "wrong"}
+        terminal_results = {"correct", "partial", "wrong", "no_hit"}
         validated = sum(1 for r in results if r.get("result") in terminal_results)
         correct = sum(1 for r in results if r.get("result") == "correct")
         failed = sum(1 for r in results if r.get("error") or r.get("result") not in terminal_results)

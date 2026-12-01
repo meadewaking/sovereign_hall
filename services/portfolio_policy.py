@@ -33,6 +33,15 @@ def _parse_date(value: Any) -> datetime | None:
             return None
 
 
+def position_limits(position, *, stop_loss_pct, take_profit_pct, max_holding_days):
+    """A position contract may tighten, but never relax, the account's exit rules."""
+    return {
+        'stop_loss_pct': max(stop_loss_pct, float(position.get('strategy_stop_loss_pct') or stop_loss_pct)),
+        'take_profit_pct': min(take_profit_pct, float(position.get('strategy_take_profit_pct') or take_profit_pct)),
+        'max_holding_days': min(max_holding_days, int(position.get('holding_period_days') or max_holding_days)),
+    }
+
+
 def review_position(
     ticker: str,
     avg_cost: float,

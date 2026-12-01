@@ -94,6 +94,6 @@ async def test_source_provenance_survives_actual_database(tmp_path):
             stored=Document.from_dict(dict(await cur.fetchone()))
         assert document_time_audit(stored)['publish_time_source']=='structured_disclosure_notice'
         assert document_time_audit(stored)['publication_time_known']
-        assert stored.content == ' '.join(docs[0].content.split())
+        assert stored.content == docs[0].content
     finally:
         await db.close()

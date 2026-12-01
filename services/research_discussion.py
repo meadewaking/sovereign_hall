@@ -274,6 +274,7 @@ class ResearchDiscussionSystem:
                     confidence=confidence,
                     target_price=take_profit,
                     stop_loss=stop_loss,
+                    target_unit='fraction',
                     discussion_context=conclusion[:1000],
                     expected_days=expected_days,
                 )

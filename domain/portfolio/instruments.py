@@ -233,6 +233,22 @@ class InstrumentProfile:
             return False
         return True
 
+    @property
+    def minimum_order(self) -> int:
+        return int(self.min_first_buy_size or (200 if self.ticker.startswith('688') else self.lot_size))
+
+    @property
+    def order_step(self) -> int:
+        return int(self.incremental_step or (1 if self.ticker.startswith('688') else self.lot_size))
+
+    def order_quantity(self, maximum: int, *, liquidating: int | None = None) -> int:
+        """STAR orders start at 200 shares and increase by one. Allow a full odd-lot exit."""
+        if liquidating is not None and maximum >= liquidating and self.sell_odd_lot_rule != 'round_lots_only':
+            return max(0, liquidating)
+        if maximum < self.minimum_order:
+            return 0
+        return self.minimum_order + (int(maximum) - self.minimum_order) // self.order_step * self.order_step
+
     @classmethod
     def from_ticker(
         cls,
@@ -263,6 +279,8 @@ class InstrumentProfile:
             min_first_buy_size=min_first_buy_size,
             incremental_step=incremental_step,
             sell_odd_lot_rule=sell_odd_lot_rule,
-            settlement=settlement,
+            # Default domestic equity funds and unclassified funds conservatively to T+1.
+            # These explicitly identified products support intraday turnaround.
+            settlement=settlement or ('T+0' if code in {'511880', '511990', '513100', '513500', '518880'} else 'T+1'),
             trading_venue=trading_venue,
         )

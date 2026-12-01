@@ -16,7 +16,7 @@ async def setup_case(tmp_path, monkeypatch, bars, *, start='2026-07-28T23:34:18'
     db = tmp_path/'feedback.db'
     rec = DecisionRecorder(str(db))
     key = await rec.record_decision(ticker='600522', decision=direction,
-                                   confidence=.7, target_price=.05, stop_loss=.05,
+                                   confidence=.7, target_price=.05, stop_loss=.05, target_unit='fraction',
                                    entry_price=10., expected_days=days)
     with sqlite3.connect(db) as conn:
         conn.execute('UPDATE price_predictions SET predicted_at=?, entry_date=? WHERE id=?', (start,start,key))
@@ -155,3 +155,33 @@ async def test_missing_intraday_entry_bar_cannot_grade_later_move(tmp_path, monk
     result=await rec.validate_single(key)
     assert result.get('error')=='prediction_entry_session_incomplete'
     assert stored(db)==('pending','unknown',None)
+
+
+@pytest.mark.parametrize('direction', ['long', 'short'])
+async def test_expiry_without_barrier_is_a_scored_miss_in_both_apis(tmp_path, monkeypatch, direction):
+    from sovereign_hall.services.prediction_tracker import PredictionTracker
+    db, rec, _, market = await setup_case(tmp_path, monkeypatch, [bar(f'2026-07-{d}') for d in (29, 30, 31)],
+                                           direction=direction)
+    tracker = PredictionTracker(str(db))
+    assert await tracker.validate_predictions(ticker='600522') == 1
+    assert stored(db) == ('validated', 'no_hit', '2026-07-31')
+    stats = await rec.calculate_accuracy_stats()
+    assert (stats['no_hit'], stats['total'], stats['accuracy']) == (1, 1, 0)
+    stats = await tracker.calculate_accuracy_stats(period_days=3650)
+    assert (stats['no_hit'], stats['total_predictions'], stats['win_rate']) == (1, 1, 0)
+    market.get_current_price.assert_not_awaited()
+
+
+@pytest.mark.parametrize('start,bars,error', [
+    ('2026-07-28T16:00:00', [bar('2026-07-29', high=11, low=9)], 'prediction_same_bar_ambiguous'),
+    ('2026-07-28T11:00:00', [bar('2026-07-28', high=11)], 'prediction_entry_session_ambiguous'),
+    ('2026-07-28T11:00:00', [bar(f'2026-07-{d}') for d in (28, 29, 30, 31)], 'prediction_expiry_evidence_incomplete'),
+])
+async def test_daily_ambiguity_leaves_retry_queue(tmp_path, monkeypatch, start, bars, error):
+    db, rec, _, market = await setup_case(tmp_path, monkeypatch, bars, start=start, direction='long')
+    assert (await rec.validate_pending())['results'][0]['error'] == error
+    assert stored(db) == ('unjudgeable', 'unknown', None)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute('SELECT disposition,last_error,next_attempt_at FROM prediction_validation_attempts').fetchone() == (
+            'unjudgeable', error, None)
+    assert (await rec.validate_pending())['attempted'] == 0 and market.get_ohlc.await_count == 1

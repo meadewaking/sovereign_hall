@@ -25,8 +25,7 @@ class LearningEngine:
         """Describe features of the *known-error subset* only.
 
         PR5.1: this method must not output an overall accuracy.  The
-        denominator (correct + partial + wrong, with unknown / expired /
-        execution-rejected feedback kept separate) is reported by
+        denominator (correct + partial + wrong + no_hit) is reported by
         ``get_accuracy_stats`` and the dedicated error-profile analysis.
         Here we only describe what the wrong/partial rows in the queried
         window share, so a downstream prompt cannot misread a subset
@@ -91,7 +90,7 @@ class LearningEngine:
             async with db.execute("""
                 SELECT * FROM price_predictions
                 WHERE status = 'validated'
-                AND result IN ('correct', 'partial', 'wrong')
+                AND result IN ('correct', 'partial', 'wrong', 'no_hit')
                 ORDER BY validated_at DESC, predicted_at DESC
                 LIMIT ?
             """, (limit,)) as cursor:
@@ -295,34 +294,8 @@ class LearningEngine:
         return "long_horizon"
 
     async def get_accuracy_stats(self) -> Dict:
-        """获取准确率统计"""
-        async with aiosqlite.connect(self.db_path) as db:
-            async with db.execute("""
-                SELECT
-                    COUNT(*) as total,
-                    SUM(CASE WHEN result = 'correct' THEN 1 ELSE 0 END) as correct,
-                    SUM(CASE WHEN result = 'partial' THEN 1 ELSE 0 END) as partial,
-                    SUM(CASE WHEN result = 'wrong' THEN 1 ELSE 0 END) as wrong,
-                    AVG(accuracy_score) as avg_accuracy
-                FROM price_predictions
-                WHERE status = 'validated'
-                AND result IN ('correct', 'partial', 'wrong')
-            """) as cursor:
-                row = await cursor.fetchone()
-                if not row or row[0] == 0:
-                    return {"total": 0, "correct": 0, "partial": 0, "wrong": 0, "accuracy": 0.0}
-
-                total, correct, partial, wrong, avg_acc = row
-                accuracy = (correct + partial * 0.5) / total if total > 0 else 0
-
-                return {
-                    "total": total,
-                    "correct": correct or 0,
-                    "partial": partial or 0,
-                    "wrong": wrong or 0,
-                    "accuracy": accuracy,
-                    "avg_accuracy": avg_acc or 0,
-                }
+        from .decision_tracker import DecisionRecorder
+        return await DecisionRecorder(self.db_path).calculate_accuracy_stats()
 
     async def update_playbook(self) -> int:
         """将验证结果自动写入playbook表"""

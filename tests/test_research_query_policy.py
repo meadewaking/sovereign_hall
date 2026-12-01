@@ -16,7 +16,7 @@ from sovereign_hall.run_discussion import stage1_mass_search
 async def test_feedback_excludes_future_unfinished_other_topic_and_duplicate_ticker(tmp_path):
     async with aiosqlite.connect(tmp_path/'feedback.db') as c:
         c.row_factory = aiosqlite.Row
-        await c.executescript('''CREATE TABLE research_rounds(id TEXT, base_topic TEXT, completed_at TEXT);
+        await c.executescript('''CREATE TABLE research_rounds(id TEXT, base_topic TEXT, completed_at TEXT, status TEXT);
         CREATE TABLE simulation_committee_outcomes(id INTEGER, round_id TEXT, ticker TEXT,
         evidence_gaps TEXT, reconsider_if TEXT, created_at TEXT, direction TEXT, outcome_code TEXT);''')
         entries = [
@@ -27,9 +27,11 @@ async def test_feedback_excludes_future_unfinished_other_topic_and_duplicate_tic
             ('unfinished', '银行', None, '2026-09-23', '512803'),
             ('other', '医药', '2026-09-23', '2026-09-23', '512804'),
             ('stale', '银行', '2026-09-01', '2026-09-01', '512805'),
+            ('failed', '银行', '2026-09-23', '2026-09-23', '512806'),
         ]
         for i, (rid, topic, completed, created, ticker) in enumerate(entries):
-            await c.execute('INSERT INTO research_rounds VALUES (?,?,?)', (rid, topic, completed))
+            await c.execute('INSERT INTO research_rounds VALUES (?,?,?,?)',
+                            (rid, topic, completed, 'failed' if rid == 'failed' else 'completed'))
             await c.execute('INSERT INTO simulation_committee_outcomes VALUES (?,?,?,?,?,?,?,?)',
                             (i, rid, ticker, '["营收和拨备覆盖率缺失"]', '[]', created, 'hold', 'committee_hold'))
         await c.commit()
@@ -46,7 +48,7 @@ def test_budget_preserves_exploration_and_failure_fallback(mode):
     generated = [f'银行 经营指标{i}' for i in range(8)]
     templates = [f'银行 查询维度{i}' for i in range(8)]
     selected, audit = select_research_queries(generated, templates, count=8, deployment=True,
-                                             policy='feedback_gap_v1', generation_mode=mode)
+                                             policy='feedback_gap_v1', generation_mode=mode, has_feedback=True)
     assert len(selected) == 8
     assert selected == (templates if mode == 'fallback' else generated[:4] + templates[:4])
     assert audit['selected_generated_count'] == (0 if mode == 'fallback' else 4)

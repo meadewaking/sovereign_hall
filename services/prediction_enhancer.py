@@ -191,7 +191,7 @@ class PredictionEnhancer:
                 FROM price_predictions
                 WHERE status IN ('validated', 'expired')
                 AND predicted_at >= date('now', '-30 days')
-                AND result IN ('correct', 'partial', 'wrong')
+                AND result IN ('correct', 'partial', 'wrong', 'no_hit')
             """)
             row = await cursor.fetchone()
         if row and row[0] is not None and row[0] < 0.4:

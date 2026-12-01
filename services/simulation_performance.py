@@ -420,7 +420,7 @@ async def collect_simulation_performance(
 
 
 async def _collect_account_snapshot(conn, simulation, market, window_start):
-    from sovereign_hall.services.portfolio_policy import review_position
+    from sovereign_hall.services.portfolio_policy import position_limits, review_position
 
     async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cursor:
         tables = {row[0] async for row in cursor}
@@ -474,6 +474,8 @@ async def _collect_account_snapshot(conn, simulation, market, window_start):
         source = str(quote.get("source") or "realtime_quote_unavailable")
         fetched_at = str(quote.get("quoted_at") or "")
         avg_cost = float(position.get("avg_cost") or 0.0)
+        limits = position_limits(position, stop_loss_pct=simulation.stop_loss_pct,
+                                 take_profit_pct=simulation.take_profit_pct, max_holding_days=simulation.max_holding_days)
         review = review_position(
             ticker=code,
             avg_cost=avg_cost,
@@ -483,9 +485,7 @@ async def _collect_account_snapshot(conn, simulation, market, window_start):
             price_source='verified_session_valuation' if quote.get('valuation_only') else source,
             now=review_now,
             max_price_age_days=simulation.max_trade_price_age_days,
-            stop_loss_pct=simulation.stop_loss_pct,
-            take_profit_pct=simulation.take_profit_pct,
-            max_holding_days=simulation.max_holding_days,
+            **limits,
         )
         if quote.get("valuation_only") and review.action != "exit":
             review = replace(review, action="market_closed", reason="休市期间按最近交易时报价估值；成交等待开市实时行情")
@@ -499,11 +499,9 @@ async def _collect_account_snapshot(conn, simulation, market, window_start):
             "shares": int(position.get("shares") or 0),
             "avg_cost": avg_cost,
             "opened_at": position.get("opened_at"),
-            "stop_loss_pct": simulation.stop_loss_pct,
-            "stop_price": avg_cost * (1.0 + simulation.stop_loss_pct),
-            "take_profit_pct": simulation.take_profit_pct,
-            "take_profit_price": avg_cost * (1.0 + simulation.take_profit_pct),
-            "max_holding_days": simulation.max_holding_days,
+            **limits,
+            "stop_price": avg_cost * (1.0 + limits['stop_loss_pct']),
+            "take_profit_price": avg_cost * (1.0 + limits['take_profit_pct']),
             "peak_price": peak_price,
             "peak_drawdown": peak_drawdown,
             "last_reviewed_at": position.get("last_reviewed_at"),

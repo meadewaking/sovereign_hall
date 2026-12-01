@@ -209,7 +209,9 @@ def compact_document_indexes(conn: sqlite3.Connection) -> list[str]:
         sql = conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (unique,)).fetchone()[0]
         normalized = ' '.join(sql.split()).lower()
         expected = f'where {column} is not null and {column} <> \'\''
-        if columns(unique) != [column] or columns(duplicate) != [column] or not normalized.endswith(expected):
+        root_only = expected.replace('where ', 'where version_of is null and ')
+        if (columns(unique) != [column] or columns(duplicate) != [column]
+                or not normalized.endswith((expected, root_only))):
             continue
         conn.execute(f'DROP INDEX "{duplicate}"')
         removed.append(duplicate)

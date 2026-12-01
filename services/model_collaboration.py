@@ -162,11 +162,20 @@ class CollaborativeLLM:
             }
             if not priority:
                 self._base_sources.setdefault(key, {})[identity] = copy.deepcopy(sources[identity])
+                crawled_at = get('crawled_at')
+                if crawled_at:
+                    self._base_sources[key][identity]['crawled_at'] = str(crawled_at)
+                original_format = get('original_format') or metadata.get('original_format')
+                if original_format:
+                    self._base_sources[key][identity]['original_format'] = original_format
         # Keep full original text only for bounded in-flight round contexts.
         while len(self._sources) > 4:
             expired = next(iter(self._sources))
             del self._sources[expired]
             self._base_sources.pop(expired, None)
+
+    def original_documents(self, round_id):
+        return copy.deepcopy(list(self._base_sources.get(round_id or 'interactive', {}).values()))
 
     def source_packet(self, proposal, round_id, *, original_only=False):
         ticker = str(proposal.get("ticker") or "")
@@ -193,6 +202,8 @@ class CollaborativeLLM:
             excerpt = content[start:start + min(6000, remaining)]
             packet.append({**row, "content": excerpt, "excerpt_start": start,
                            "full_content_chars": len(content)})
+            packet[-1].pop('crawled_at', None)  # acquisition receipt is not part of the legacy review wire
+            packet[-1].pop('original_format', None)
             remaining -= len(excerpt)
         return packet
 
@@ -357,7 +368,8 @@ def parse_span_review(raw: str, sources: list[dict]) -> dict:
 
 async def review_committee_decision(llm, proposal, decision, discussion, *, round_id,
                                     execute_stage, meeting_store=None, meeting_id=None,
-                                    supplement=None, learned_context=""):
+                                    supplement=None, learned_context="", first_review_raw=None,
+                                    on_first_request=None, resolution_mode=False):
     """One K3.1 verdict, at most one DS supplement and one K3.1 re-review."""
     original = copy.deepcopy(decision)
     reviewer = llm.reviewer.for_round(round_id)
@@ -385,6 +397,8 @@ async def review_committee_decision(llm, proposal, decision, discussion, *, roun
         )
     prompt_version = REVIEW_PROMPT_VERSION if span_wire else VERSION
     parse = parse_span_review if span_wire else parse_review
+    resolution = None
+    requested_questions = []
     for attempt in range(2 if research_quorum_met else 0):
         sources = original_sources if attempt == 0 else llm.source_packet(proposal, round_id)
         from .review_citations import source_spans
@@ -396,24 +410,39 @@ async def review_committee_decision(llm, proposal, decision, discussion, *, roun
             "learned_context": learned_context[:6000],
             "simulation_policy": get_config().get("simulation", {}),
         }
+        stage_version = prompt_version
+        if attempt and resolution is not None:
+            from .etf_evidence_contract import bind_for_review
+            packet['question_resolution'] = bind_for_review(resolution, sources)
+            stage_version += '_etf_question_v1'
+            packet['version'] = stage_version
+            system += '\n逐项核对question_resolution。元数据及答案摘要不能充当审批引文；未知和递延的问题仍未解决。'
         prompt = json.dumps(packet, ensure_ascii=False, default=str)
-        results, audit = await execute_stage([{
-            "label": "K3.1-final-review", "seat_role": "senior_reviewer",
-            "model": reviewer.model, "provider": reviewer.provider,
-            "profile": reviewer.profile, "base_url": reviewer.base_url,
-            "input_material": {"system": system, "packet": packet},
-            "factory": lambda prompt=prompt: reviewer.chat(
-                system=system, user=prompt, temperature=0.2, json_output=True),
-        }], timeout_seconds=float(llm.settings.get("review_timeout_seconds", 180)),
-            stage="k3_final_review" if attempt == 0 else "k3_final_recheck",
-            max_concurrency=1, meeting_store=meeting_store, meeting_id=meeting_id,
-            prompt_version=prompt_version, parse_output=lambda raw: parse(raw, sources))
-        audits.append(audit)
-        raw = results[0]
+        if attempt == 0 and first_review_raw is not None:
+            raw = first_review_raw
+        else:
+            results, audit = await execute_stage([{
+                "label": "K3.1-final-review", "seat_role": "senior_reviewer",
+                "model": reviewer.model, "provider": reviewer.provider,
+                "profile": reviewer.profile, "base_url": reviewer.base_url,
+                "input_material": {"system": system, "packet": packet},
+                "factory": lambda prompt=prompt: reviewer.chat(
+                    system=system, user=prompt, temperature=0.2, json_output=True),
+            }], timeout_seconds=float(llm.settings.get("review_timeout_seconds", 180)),
+                stage="k3_final_review" if attempt == 0 else "k3_final_recheck",
+                max_concurrency=1, meeting_store=meeting_store, meeting_id=meeting_id,
+                prompt_version=stage_version, parse_output=lambda raw: parse(raw, sources))
+            audits.append(audit)
+            raw = results[0]
         turns.append({"model": reviewer.model, "raw_output": raw})
         parsed = parse(raw, sources)
         if not parsed.get("schema_valid") or parsed["action"] != "request_evidence" or attempt:
             break
+        requested_questions = list(parsed['questions'])
+        if on_first_request:
+            # `turns` is mutable. The first-request envelope must be exactly
+            # the input preceding this verdict, without the verdict appended.
+            on_first_request(copy.deepcopy({**packet, 'supplement': []}), raw)
         if supplement is None:
             break
         try:
@@ -429,10 +458,22 @@ async def review_committee_decision(llm, proposal, decision, discussion, *, roun
                 audits.append(response["stage_audit"])
             known = {row["sha256"] for row in original_sources}
             novel = [row for row in new_sources if row.get("content") and
-                     hashlib.sha256(row["content"].encode()).hexdigest() not in known]
-            if not novel:
+                      hashlib.sha256(row["content"].encode()).hexdigest() not in known]
+            if resolution_mode and isinstance(response, dict):
+                resolution = response.get('resolution')
+                targeted = turns[-1]['targeted_evidence']
+                targeted['deferred_questions'] = response.get('deferred_questions', [])
+                targeted['run_status'] = response.get('run_status', 'failed')
+                if resolution:
+                    targeted['question_id'] = resolution['question']['question_id']
+                    targeted['reason_code'] = resolution['reason_code']
+                # New, unrelated documents are not a reason for another verdict.
+                if not resolution or (not resolution['bindings'] and not novel):
+                    break
+            if not novel and resolution is None:
                 break
-            llm.remember_sources(new_sources, round_id, priority=True)
+            if novel:
+                llm.remember_sources(new_sources, round_id, priority=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -442,6 +483,9 @@ async def review_committee_decision(llm, proposal, decision, discussion, *, roun
     result = {**decision, "research_committee_decision": original,
               "decision_authority": prompt_version, "final_review_model": reviewer.model,
               "final_review": parsed, "final_review_turns": turns}
+    if resolution is not None:
+        from .etf_evidence_contract import bind_for_review
+        result['question_resolution'] = bind_for_review(resolution, llm.source_packet(proposal, round_id))
     if not parsed.get("schema_valid"):
         reason = parsed.get("error") or "review_not_completed"
         result.update(direction="hold", target_position=0.0, confidence=0.0,
@@ -453,5 +497,19 @@ async def review_committee_decision(llm, proposal, decision, discussion, *, roun
                       target_position=parsed["position"], decision_evidence=parsed["key_evidence"],
                       evidence_gaps=parsed["key_evidence"] if parsed["direction"] == "hold" else [],
                       reconsider_if=[parsed["invalid_if"]],
-                      risk_flags=list(dict.fromkeys([*decision.get("risk_flags", []), *parsed["risk_flags"]])))
+                       risk_flags=list(dict.fromkeys([*decision.get("risk_flags", []), *parsed["risk_flags"]])))
+        if requested_questions and parsed['direction'] == 'hold':
+            # Preserve the original research backlog, not the model's list of
+            # affirmative facts. A recheck can replace it with narrower gaps.
+            remaining = list(parsed['questions']) if parsed['action'] == 'request_evidence' else []
+            resolved = result.get('question_resolution')
+            if resolved:
+                selected = resolved['question']['original_index']
+                for i, question in enumerate(requested_questions):
+                    if i != selected or resolved['status'] != 'answered':
+                        remaining.append(question)
+                if resolved['status'] == 'answered':
+                    remaining = [q for q in remaining if q != requested_questions[selected]]
+            if remaining or resolved:
+                result['evidence_gaps'] = list(dict.fromkeys(remaining))
     return result, audits, turns

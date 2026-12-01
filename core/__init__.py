@@ -150,6 +150,7 @@ class Document:
                 "importance_score": data.get("importance_score", 0.0),
                 "publish_time": data.get("publish_time"),
                 "publish_time_source": data.get("publish_time_source"),
+                "original_format": data.get("original_format"),
                 "crawled_at": data.get("crawled_at"),
             }
 

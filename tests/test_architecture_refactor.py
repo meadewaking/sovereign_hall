@@ -1737,6 +1737,12 @@ async def test_simulated_sell_deducts_commission_stamp_duty_and_slippage(
         reason="close position",
         idempotency_key="architecture:cost:sell",
     )
+    assert (await simulation.execute_intent(sell_intent))["blocker_code"] == "settlement_pending"
+    # Move the synthetic purchase to the preceding session, then charge sale fees.
+    async with db.transaction(immediate=True) as conn:
+        prior = (datetime.now() - timedelta(days=1)).isoformat()
+        await conn.execute("UPDATE simulation_trades SET traded_at=?,quote_fetched_at=? WHERE intent_id=?",
+                           (prior, prior, buy_intent))
     assert (await simulation.execute_intent(sell_intent))["action"] == "sell"
 
     conn = await db._get_connection()

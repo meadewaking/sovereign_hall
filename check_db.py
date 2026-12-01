@@ -2378,9 +2378,9 @@ def show_stats(db_path):
                 c.execute("""
                     SELECT
                         SUM(CASE WHEN status = 'validated'
-                                  AND result IN ('correct', 'partial', 'wrong') THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN status = 'validated'
-                                  AND COALESCE(result, 'unknown') NOT IN ('correct', 'partial', 'wrong')
+                                  AND result IN ('correct', 'partial', 'wrong', 'no_hit') THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN status = 'unjudgeable' OR (status = 'validated'
+                                  AND COALESCE(result, 'unknown') NOT IN ('correct', 'partial', 'wrong', 'no_hit'))
                                  THEN 1 ELSE 0 END)
                     FROM price_predictions
                 """)

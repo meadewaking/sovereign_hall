@@ -29,13 +29,12 @@ def affordable_lot_quantity(cash, price, profile, cost_schedule, *, value_budget
     if not all(math.isfinite(float(v)) for v in (cash, price)) or price <= 0 or cash <= 0:
         return 0
     budget = min(cash, value_budget) if value_budget is not None else cash
-    lots = max(0, int(budget / price / profile.lot_size))
-    while lots > 0:
-        shares = lots * profile.lot_size
+    shares = profile.order_quantity(int((budget + 1e-9) / price))
+    while shares >= profile.minimum_order:
         cost = cost_schedule.calculate(profile, "buy", price=price, shares=shares)
         if cost.notional + cost.total <= cash + 1e-9:
             return shares
-        lots -= 1
+        shares -= profile.order_step
     return 0
 
 

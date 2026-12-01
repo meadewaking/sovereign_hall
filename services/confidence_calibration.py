@@ -38,7 +38,7 @@ def summarize(rows, *, cutoff, minimum_samples=30):
         if end > cutoff or validated > cutoff or validated < start:
             excluded['not_available_at_cutoff'] += 1
             continue
-        if row.get('status') != 'validated' or row.get('result') not in {'correct', 'wrong', 'partial'}:
+        if row.get('status') != 'validated' or row.get('result') not in {'correct', 'wrong', 'partial', 'no_hit'}:
             excluded['unjudgeable'] += 1
             continue
         version = row.get('policy_snapshot_id') or 'unknown'

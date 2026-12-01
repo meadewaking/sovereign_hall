@@ -22,7 +22,7 @@ async def load_topic_research_gaps(db_service, topic, *, as_of, days=7, limit=2)
            JOIN research_rounds r ON r.id = o.round_id
            WHERE r.base_topic = ? AND o.direction = 'hold'
              AND o.outcome_code = 'committee_hold'
-             AND r.completed_at IS NOT NULL
+              AND r.status = 'completed' AND r.completed_at IS NOT NULL
              AND datetime(r.completed_at) <= datetime(?)
              AND datetime(o.created_at) <= datetime(?)
              AND datetime(o.created_at) >= datetime(?)
@@ -51,7 +51,7 @@ async def load_topic_research_gaps(db_service, topic, *, as_of, days=7, limit=2)
 
 
 def select_research_queries(generated, templates, *, count, deployment,
-                            policy='legacy', generation_mode='primary'):
+                            policy='legacy', generation_mode='primary', has_feedback=False):
     """Give generated gap queries a bounded share; keep legacy failure fallback."""
     def unique(values):
         seen, result = set(), []
@@ -64,7 +64,7 @@ def select_research_queries(generated, templates, *, count, deployment,
 
     count = max(0, int(count))
     generated, templates = unique(generated), unique(templates)
-    active = (deployment and policy == FEEDBACK_QUERY_POLICY
+    active = (has_feedback and deployment and policy == FEEDBACK_QUERY_POLICY
               and generation_mode in {'primary', 'repaired'})
     if active:
         share = count // 2

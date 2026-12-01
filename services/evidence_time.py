@@ -104,6 +104,22 @@ def source_time_metadata(*, snippet: str = "", html: str = "", url: str = "",
     return metadata
 
 
+def original_time_metadata(metadata, original_format, text):
+    """Accept a publisher's explicit release field. Observation dates are not releases."""
+    pattern = (r'^(?:公告送出日期|公告发布日期)[：: \t]+([^\r\n]+)$' if original_format == 'manager_pdf'
+               else r'^(?:发布时间|发布日期),([^,\r\n]+)$')
+    values = {_date(match[1]) for line in text.splitlines() if (match := re.fullmatch(pattern, line))}
+    meta = {**metadata, 'original_format': original_format}
+    if values:
+        published = next(iter(values)) if len(values) == 1 else None
+        if published and datetime.fromisoformat(published).date() <= datetime.fromisoformat(meta['crawled_at']).date():
+            meta.update(publish_time=published, publish_time_source='structured_disclosure_notice')
+        else:
+            meta.pop('publish_time', None)
+            meta['publish_time_source'] = 'unknown'
+    return meta
+
+
 def document_time_audit(doc) -> dict:
     metadata = getattr(doc, "metadata", {}) or {}
     provenance = metadata.get("publish_time_source") or "legacy_unverified"

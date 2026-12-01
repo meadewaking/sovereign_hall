@@ -96,8 +96,9 @@ async def test_identity_flows_through_provider_dedupe_fulltext_sqlite_and_contex
         conn = await db._get_connection()
         async with conn.execute('SELECT * FROM documents WHERE url=?', (url,)) as cursor:
             rows = await cursor.fetchall()
-        assert len(rows) == 1
-        stored = Document.from_dict(dict(rows[0]))
+        assert {row['content'] for row in rows} == {doc.content, full.content}
+        [full_id], = await db.resolve_document_lineage([full])
+        stored = Document.from_dict(await db.get_document(full_id))
         context, audit = build_evidence_context(
             [stored], max_docs=30, doc_chars=1200, context_chars=24000,
         )

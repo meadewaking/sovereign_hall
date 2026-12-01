@@ -84,6 +84,17 @@ def document_content_hash(content: Any) -> str:
     return hashlib.sha256(normalize_document_text(content).encode("utf-8")).hexdigest()
 
 
+def document_edition_hash(doc) -> str:
+    """Hash the actual text and its acquisition metadata, before deduplication."""
+    metadata = getattr(doc, 'metadata', {}) or {}
+    values = [normalize_document_url(doc.url), normalize_document_text(doc.title), doc.source,
+              doc.content, str(doc.publish_time or ''), metadata.get('publish_time_source'),
+              str(doc.crawled_at or getattr(doc, 'timestamp', '') or '')]
+    if metadata.get('original_format'):
+        values.append(metadata['original_format'])
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
 def is_storable_document(title: Any, content: Any, source: Any, doc_id: Any = "") -> bool:
     source_text = str(source or "").strip()
     doc_id_text = str(doc_id or "").strip()
@@ -309,6 +320,9 @@ class DatabaseService:
             """)
 
         await self._add_column_if_missing(conn, "documents", "crawled_at", "TEXT")
+        await self._add_column_if_missing(conn, "documents", "edition_hash", "TEXT")
+        await self._add_column_if_missing(conn, "documents", "original_format", "TEXT")
+        await self._add_column_if_missing(conn, "documents", "version_of", "TEXT")
         await self._add_column_if_missing(conn, "documents", "content_hash", "TEXT")
         await self._add_column_if_missing(conn, "documents", "publish_time_source", "TEXT")
         await self._backfill_document_hashes(conn)
@@ -475,16 +489,17 @@ class DatabaseService:
         await apply_architecture_migrations(conn)
 
         await self._create_index_if_possible(conn, "CREATE INDEX IF NOT EXISTS idx_documents_sector ON documents(sector)")
-        await self._create_index_if_possible(
-            conn,
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_documents_url "
-            "ON documents(url) WHERE url IS NOT NULL AND url <> ''",
-        )
-        await self._create_index_if_possible(
-            conn,
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_documents_content_hash "
-            "ON documents(content_hash) WHERE content_hash IS NOT NULL AND content_hash <> ''",
-        )
+        # A URL identifies a source, not a particular edition. Keep one canonical
+        # root and let historical editions participate in normal archive/forget rules.
+        for column in ('url', 'content_hash'):
+            index = f'ux_documents_{column}'
+            old = await (await conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (index,))).fetchone()
+            if old and 'version_of' not in old[0]:
+                await conn.execute(f'DROP INDEX {index}')
+            await self._create_index_if_possible(conn, f'CREATE UNIQUE INDEX IF NOT EXISTS {index} '
+                f"ON documents({column}) WHERE version_of IS NULL AND {column} IS NOT NULL AND {column} <> ''")
+        await conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_document_edition ON documents(edition_hash) '
+                           'WHERE edition_hash IS NOT NULL')
         # Unique indexes already serve nonempty identity lookups. Retain the
         # fallback only for legacy databases where unique creation failed.
         for column in ('url', 'content_hash'):
@@ -581,7 +596,11 @@ class DatabaseService:
 
     @_atomic_write
     async def add_document(self, doc: Any, *, round_id: str | None = None) -> bool:
-        """添加文档"""
+        conn = await self._get_connection()
+        await self._ensure_initialized()
+        return await self._store_document(conn, doc, round_id=round_id, exact=bool(round_id))
+
+    async def _store_document(self, conn, doc, *, round_id, exact):
         if isinstance(doc, dict):
             from ..core import Document
             doc = Document.from_dict(doc)
@@ -592,13 +611,15 @@ class DatabaseService:
             return getattr(doc, name, default)
 
         publish_time_source = (_attr('metadata', {}) or {}).get('publish_time_source')
-        crawled_at = _attr('crawled_at') or datetime.now().astimezone().isoformat()
+        crawled_at = _attr('crawled_at') or _attr('timestamp') or datetime.now().astimezone()
+        if isinstance(crawled_at, datetime):
+            crawled_at = crawled_at.isoformat()
         publish_time = _attr('publish_time')
         if isinstance(publish_time, datetime):
             publish_time = publish_time.isoformat()
 
         title = normalize_document_text(_attr('title', ''))
-        content = normalize_document_text(_attr('content', ''))
+        content = str(_attr('content', '') or '')
         url = normalize_document_url(_attr('url', ''))
         source = str(_attr('source', '') or '').strip()
         sector = str(_attr('sector', '') or '').strip()
@@ -609,17 +630,27 @@ class DatabaseService:
             logger.debug("Skipped non-storable document: source=%s title=%r", source, title[:80])
             return False
 
-        conn = await self._get_connection()
-        await self._ensure_initialized()
-
+        edition = document_edition_hash(doc)
+        match = await (await conn.execute("SELECT id,content='' AS forgotten FROM documents WHERE edition_hash=?",
+                                          (edition,))).fetchone()
+        if match and not match['forgotten']:
+            await self._link_round_document(conn, round_id, match['id'])
+            return False
+        if match:
+            if not exact:
+                return False
+            # An exact re-acquisition may restore a deliberately forgotten body.
+            await conn.execute('UPDATE documents SET content=? WHERE id=? AND content=\'\'', (content, match['id']))
+            await self._link_round_document(conn, round_id, match['id'])
+            return True
         async with conn.execute(
             """
             SELECT id, LENGTH(COALESCE(content, '')) AS content_len,
                    content = '' AND COALESCE(content_hash, '') <> '' AS body_forgotten
             FROM documents
             WHERE id = ?
-               OR (? <> '' AND url = ? AND url <> '')
-               OR (content_hash = ? AND content_hash <> '')
+               OR (version_of IS NULL AND ? <> '' AND url = ? AND url <> '')
+               OR (version_of IS NULL AND content_hash = ? AND content_hash <> '')
             ORDER BY
                 CASE
                     WHEN id = ? THEN 0
@@ -639,6 +670,19 @@ class DatabaseService:
             except json.JSONDecodeError:
                 keywords = [keywords] if keywords.strip() else []
 
+        version_of = None
+        if existing:
+            if not exact:
+                if existing['body_forgotten'] or len(content) <= int(existing['content_len'] or 0):
+                    return False
+                other = await (await conn.execute("SELECT id FROM documents WHERE version_of IS NULL "
+                    "AND content_hash=? AND content_hash<>'' AND id<>? LIMIT 1", (content_hash, existing['id']))).fetchone()
+                if other:
+                    return False
+            version_of = str(existing['id'])
+            doc_id = 'edition_' + edition
+        if not exact and not existing and await self._document_forgotten(conn, url, content_hash):
+            return False
         values = (
             doc_id,
             title,
@@ -654,59 +698,12 @@ class DatabaseService:
             crawled_at,
         )
 
-        if existing:
-            if not round_id and existing["body_forgotten"]:
-                return False  # cleared by the metabolism; only a round may revive it
-            if len(content) > int(existing["content_len"] or 0):
-                # The matching URL/id row and matching content-hash row can be
-                # different legacy records.  Updating the former to the
-                # latter's hash would violate the unique index and turn an
-                # ordinary duplicate into a noisy per-round warning.
-                async with conn.execute(
-                    """
-                    SELECT id
-                    FROM documents
-                    WHERE content_hash = ? AND content_hash <> '' AND id <> ?
-                    LIMIT 1
-                    """,
-                    (content_hash, existing["id"]),
-                ) as cursor:
-                    hash_owner = await cursor.fetchone()
-                if hash_owner:
-                    await self._link_round_document(
-                        conn,
-                        round_id,
-                        str(hash_owner["id"]),
-                    )
-                    logger.debug(
-                        "Skipped cross-key duplicate document: existing_id=%s hash_owner=%s",
-                        existing["id"],
-                        hash_owner["id"],
-                    )
-                    return False
-                await conn.execute(
-                    """
-                    UPDATE documents
-                    SET title = ?, content = ?, url = ?, source = ?, sector = ?,
-                        keywords = ?, publish_time = ?, embedding = ?, content_hash = ?,
-                        publish_time_source = ?, crawled_at = ?
-                    WHERE id = ?
-                    """,
-                    values[1:] + (existing["id"],),
-                )
-                await self._link_round_document(conn, round_id, str(existing["id"]))
-                return True
-            await self._link_round_document(conn, round_id, str(existing["id"]))
-            return False
-
-        if not round_id and await self._document_forgotten(conn, url, content_hash):
-            return False
         await conn.execute("""
             INSERT INTO documents
             (id, title, content, url, source, sector, keywords, publish_time,
-             embedding, content_hash, publish_time_source, crawled_at, round_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, values + (round_id,))
+             embedding, content_hash, publish_time_source, crawled_at, round_id, edition_hash, version_of, original_format)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, values + (round_id, edition, version_of, (_attr('metadata', {}) or {}).get('original_format')))
         await self._link_round_document(conn, round_id, str(doc_id))
         return True
 
@@ -752,6 +749,7 @@ class DatabaseService:
         docs: List[Any],
         *,
         round_id: str | None = None,
+        freeze_editions: bool = False,
     ) -> int:
         """Persist up to ``len(docs)`` documents in a single transaction.
 
@@ -762,129 +760,12 @@ class DatabaseService:
         """
         if not docs:
             return 0
-        from ..core import Document
-
         conn = await self._get_connection()
         await self._ensure_initialized()
         saved = 0
         for doc in docs:
-            if isinstance(doc, dict):
-                doc = Document.from_dict(doc)
-
-            def _attr(name: str, default=None):
-                if isinstance(doc, dict):
-                    return doc.get(name, default)
-                return getattr(doc, name, default)
-
-            publish_time_source = (_attr('metadata', {}) or {}).get('publish_time_source')
-            crawled_at = _attr('crawled_at') or datetime.now().astimezone().isoformat()
-            publish_time = _attr('publish_time')
-            if isinstance(publish_time, datetime):
-                publish_time = publish_time.isoformat()
-
-            title = normalize_document_text(_attr('title', ''))
-            content = normalize_document_text(_attr('content', ''))
-            url = normalize_document_url(_attr('url', ''))
-            source = str(_attr('source', '') or '').strip()
-            sector = str(_attr('sector', '') or '').strip()
-            content_hash = document_content_hash(content)
-            doc_id = _attr('id') or _attr('doc_id') or f"doc_{content_hash[:16]}"
-
-            if not is_storable_document(title, content, source, doc_id):
-                continue
-
-            async with conn.execute(
-                """
-                SELECT id, LENGTH(COALESCE(content, '')) AS content_len,
-                   content = '' AND COALESCE(content_hash, '') <> '' AS body_forgotten
-                FROM documents
-                WHERE id = ?
-                   OR (? <> '' AND url = ? AND url <> '')
-                   OR (content_hash = ? AND content_hash <> '')
-                ORDER BY
-                    CASE
-                        WHEN id = ? THEN 0
-                        WHEN ? <> '' AND url = ? THEN 1
-                        ELSE 2
-                    END
-                LIMIT 1
-                """,
-                (doc_id, url, url, content_hash, doc_id, url, url),
-            ) as cursor:
-                existing = await cursor.fetchone()
-
-            keywords = _attr('keywords', [])
-            if isinstance(keywords, str):
-                try:
-                    keywords = json.loads(keywords)
-                except json.JSONDecodeError:
-                    keywords = [keywords] if keywords.strip() else []
-
-            values = (
-                doc_id,
-                title,
-                content,
-                url,
-                source,
-                sector,
-                json.dumps(keywords, ensure_ascii=False) if keywords else None,
-                publish_time,
-                json.dumps(_attr('embedding')) if _attr('embedding') else None,
-                content_hash,
-                publish_time_source,
-                crawled_at,
-            )
-
-            if existing:
-                if not round_id and existing["body_forgotten"]:
-                    continue  # cleared by the metabolism; only a round may revive it
-                if len(content) > int(existing["content_len"] or 0):
-                    async with conn.execute(
-                        """
-                        SELECT id
-                        FROM documents
-                        WHERE content_hash = ? AND content_hash <> '' AND id <> ?
-                        LIMIT 1
-                        """,
-                        (content_hash, existing["id"]),
-                    ) as cursor:
-                        hash_owner = await cursor.fetchone()
-                    if hash_owner:
-                        await self._link_round_document(
-                            conn,
-                            round_id,
-                            str(hash_owner["id"]),
-                        )
-                        continue
-                    await conn.execute(
-                        """
-                        UPDATE documents
-                        SET title = ?, content = ?, url = ?, source = ?, sector = ?,
-                            keywords = ?, publish_time = ?, embedding = ?, content_hash = ?,
-                            publish_time_source = ?, crawled_at = ?
-                        WHERE id = ?
-                        """,
-                        values[1:] + (existing["id"],),
-                    )
-                    await self._link_round_document(conn, round_id, str(existing["id"]))
-                    saved += 1
-                    continue
-                await self._link_round_document(conn, round_id, str(existing["id"]))
-                continue
-
-            if not round_id and await self._document_forgotten(conn, url, content_hash):
-                continue
-            await conn.execute(
-                """
-                INSERT INTO documents
-                (id, title, content, url, source, sector, keywords, publish_time,
-                 embedding, content_hash, publish_time_source, crawled_at, round_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                values + (round_id,),
-            )
-            await self._link_round_document(conn, round_id, str(doc_id))
-            saved += 1
+            saved += await self._store_document(conn, doc, round_id=round_id,
+                                                exact=bool(round_id) or freeze_editions)
         return saved
 
     async def resolve_document_lineage(
@@ -904,6 +785,7 @@ class DatabaseService:
 
         identities: List[Dict[str, set[str]]] = []
         all_values: Dict[str, set[str]] = {
+            "edition_hash": set(),
             "id": set(),
             "url": set(),
             "title": set(),
@@ -955,6 +837,7 @@ class DatabaseService:
             if not is_wiki:
                 content = getattr(doc, "content", "")
                 if content:
+                    values['edition_hash'].add(document_edition_hash(doc))
                     values["content_hash"].add(document_content_hash(content))
 
             identities.append(values)
@@ -969,9 +852,11 @@ class DatabaseService:
             for offset in range(0, len(ordered), 300):
                 chunk = ordered[offset : offset + 300]
                 placeholders = ",".join("?" for _ in chunk)
+                # Weak references must not expand a single URL into all its editions.
+                scope = " AND version_of IS NULL" if field in ('url', 'title', 'content_hash') else ''
                 async with conn.execute(
                     f"SELECT id, {field} FROM documents "
-                    f"WHERE {field} IN ({placeholders})",
+                    f"WHERE {field} IN ({placeholders}){scope}",
                     chunk,
                 ) as cursor:
                     rows = await cursor.fetchall()
@@ -987,6 +872,12 @@ class DatabaseService:
             # generic exact title) to attach tens of thousands of unrelated
             # documents to one round even though only hundreds were shown.
             document_ids: set[str] = set()
+            if values['edition_hash']:
+                for edition in values['edition_hash']:
+                    document_ids.update(canonical['edition_hash'].get(edition, ()))
+                # A different observation from the same URL cannot stand in for this text.
+                resolved.append(sorted(document_ids))
+                continue
             for field in ("id", "url"):
                 for candidate in values[field]:
                     document_ids.update(canonical[field].get(candidate, set()))
@@ -1023,6 +914,28 @@ class DatabaseService:
             return None
         from .storage_archive import hydrate_payload
         return await hydrate_payload(conn, "document", dict(row), "content")
+
+    async def document_version_manifest(self, ids):
+        """Content-bound input identities, including older rows referenced by wiki pages."""
+        ids = sorted(set(ids))
+        if not ids:
+            return []
+        conn = await self._get_connection()
+        versions = dict(await (await conn.execute(
+            'SELECT id, edition_hash FROM documents WHERE id IN (' + ','.join('?' for _ in ids) + ')', ids
+        )).fetchall())
+        for key in ids:
+            if not versions[key]:
+                row = await self.get_document(key)
+                if not row or not row.get('content'):
+                    raise ValueError(f'Cannot freeze unavailable legacy evidence {key}')
+                from ..core import Document
+                legacy = Document.from_dict(row)
+                # Earlier rows can have neither observation timestamp. Do not
+                # let Document's in-memory creation time change the frozen hash.
+                legacy.timestamp = row.get('crawled_at')
+                versions[key] = document_edition_hash(legacy)
+        return sorted(versions.items())
 
     async def search_documents(
         self,

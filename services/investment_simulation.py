@@ -31,6 +31,7 @@ from ..domain.portfolio.instruments import InstrumentProfile, normalize_ticker
 from ..domain.portfolio.models import ExecutionIntent
 from ..domain.portfolio.execution_policy import ExecutionPolicyLimits, cap_target_position, affordable_lot_quantity
 from ..infrastructure.sqlite.migrations import apply_architecture_migrations
+from ..infrastructure.sqlite.trading_rules import exchange_date, execution_profile, sellable_shares
 from ..services.llm_client import LLMClient
 from ..services.heuristic_policy import (
     SIMULATION_RISK_LOSS_THRESHOLD,
@@ -41,7 +42,7 @@ from ..services.heuristic_policy import (
     recent_prediction_observation_count,
     sanitize_candidate_rejection_reason,
 )
-from ..services.portfolio_policy import deployment_status, review_position
+from ..services.portfolio_policy import deployment_status, position_limits, review_position
 from ..services.reward_policy import MAX_DAILY_TRADES
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,7 @@ class InvestmentSimulation:
 
         # 当前持仓
         self.positions: Dict[str, Dict] = {}  # {ticker: {shares, avg_cost}}
+        self._session_purchases = {}  # in-memory policy fixtures; durable books use fills
         self.cash = self.initial_capital
         self.last_trade_date = None
 
@@ -612,6 +614,10 @@ class InvestmentSimulation:
                     "max_executable_quote": executable_quote_ceiling,
                 })
                 continue
+            order_profile = await execution_profile(getattr(self.db_service, '_connection', None), ticker, self.min_unit)
+            executable_quote_ceiling = self.cost_schedule.one_lot_execution_quote_ceiling(
+                order_profile, cash=cash, total_assets=total_assets, max_single_position=max_single_position,
+                lot_size=order_profile.minimum_order)
             try:
                 quote = await self.get_current_quote(ticker)
                 quote_usable = self._quote_is_fresh(quote)
@@ -718,6 +724,8 @@ class InvestmentSimulation:
                         "fetched_at": str(quote.get("fetched_at") or ""),
                         "valuation_kind": str(quote.get("valuation_kind") or "realtime"),
                         "max_executable_quote": executable_quote_ceiling,
+                        "order_rules": {"lot_size": order_profile.lot_size, "min_first_buy_size": order_profile.minimum_order,
+                                        "incremental_step": order_profile.order_step},
                     }
                     snapshot = await self.get_security_snapshot(ticker)
                     if snapshot:
@@ -733,7 +741,7 @@ class InvestmentSimulation:
                 "reason": (
                     f"当前筛选参考价{reference_price:.4f}元高于整手可执行上限"
                     f"{executable_quote_ceiling:.4f}元；账户{total_assets:.2f}元、"
-                    f"单标的上限{max_single_position:.1%}、每手{int(self.min_unit)}股。"
+                    f"单标的上限{max_single_position:.1%}、最低申报{order_profile.minimum_order}股。"
                     "该报价仅用于投委会前可行性筛选，成交时仍须重新获取实时行情；"
                     "下一轮应研究有独立证据且满足整手边界的ETF/低价候选。"
                 ),
@@ -1746,7 +1754,7 @@ class InvestmentSimulation:
             async with conn.execute(
                 """
                 SELECT id, ticker, direction, target_position, confidence, reason,
-                       defer_code, created_at, expires_at, round_id, intent_id
+                       defer_code, created_at, updated_at, expires_at, round_id, intent_id
                 FROM simulation_pending_decisions
                 WHERE status = 'pending_next_trading_session'
                 ORDER BY CASE WHEN direction IN ('sell', 'short') THEN 0 ELSE 1 END,
@@ -1757,6 +1765,8 @@ class InvestmentSimulation:
 
             eligible: List[Dict[str, Any]] = []
             for row in rows:
+                if row['defer_code'] == 'settlement_pending' and exchange_date(row['updated_at']) == datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat():
+                    continue
                 expiry_text = str(row.get("expires_at") or "")
                 durable_exit = bool(
                     row.get("intent_id")
@@ -2298,6 +2308,9 @@ class InvestmentSimulation:
 
         target_value = total_assets * target_position
         diff_value = target_value - current_position_value
+        conn = getattr(self.db_service, '_connection', None)
+        profile = await execution_profile(conn, ticker, self.min_unit)
+        session = exchange_date(quote_fetched_at)
 
         # === 买入 ===
         if diff_value > 0:
@@ -2306,15 +2319,11 @@ class InvestmentSimulation:
             # Target position describes market value; commission is paid from
             # operational cash. Dividing the target by (1 + fee) before lot
             # rounding turned an exact one-lot 10% allocation into zero shares.
-            shares_to_buy = int(buy_amount / price / self.min_unit) * self.min_unit
+            shares_to_buy = profile.order_quantity(int((buy_amount + 1e-9) / price))
 
             if shares_to_buy <= 0:
-                one_lot_value = float(price) * int(self.min_unit)
-                max_executable_quote = (
-                    buy_amount / int(self.min_unit)
-                    if self.min_unit > 0
-                    else 0.0
-                )
+                one_lot_value = float(price) * profile.minimum_order
+                max_executable_quote = buy_amount / profile.minimum_order
                 return {
                     'success': True,
                     'action': 'hold',
@@ -2352,19 +2361,20 @@ class InvestmentSimulation:
 
             if total_cost > self.cash:
                 # 资金不足，调整数量
-                max_shares = self._max_affordable_shares(self.cash, ticker, price)
+                max_shares = affordable_lot_quantity(self.cash, price, profile, self.cost_schedule,
+                                                     value_budget=buy_amount)
                 if max_shares <= 0:
                     one_lot_cost = self._trade_cost(
                         ticker,
                         "buy",
                         price=price,
-                        shares=int(self.min_unit),
+                        shares=profile.minimum_order,
                     )
                     one_lot_cash_cost = one_lot_cost.notional + one_lot_cost.total
                     max_cash_quote = self._max_affordable_quote(
                         self.cash,
                         ticker,
-                        int(self.min_unit),
+                        profile.minimum_order,
                     )
                     return {
                         'success': True,
@@ -2527,6 +2537,8 @@ class InvestmentSimulation:
                         "reason": f"模拟买入事务回滚: {exc}",
                     }
 
+            if conn is None:
+                self._session_purchases[ticker, session] = self._session_purchases.get((ticker, session), 0) + shares_to_buy
             self.cash = new_cash
             self.positions = new_positions
             self.last_trade_date = now
@@ -2550,11 +2562,21 @@ class InvestmentSimulation:
         elif diff_value < 0 and current_shares > 0:
             # 需要卖出
             sell_value = abs(diff_value)
-            shares_to_sell = (
-                current_shares
-                if target_position <= 0
-                else int(sell_value / price / self.min_unit) * self.min_unit
-            )
+            requested = current_shares if target_position <= 0 else int((sell_value + 1e-9) / price)
+            shares_to_sell = profile.order_quantity(requested, liquidating=current_shares)
+            available = (await sellable_shares(conn, profile, current_shares, session) if conn is not None
+                         else current_shares - (self._session_purchases.get((ticker, session), 0)
+                                                if profile.settlement == 'T+1' else 0))
+            if shares_to_sell > available:
+                # Each intent authorizes a single atomic fill. Keep a full-exit ruling
+                # intact when the available inventory cannot satisfy it yet.
+                pending_id = await self.record_pending_decision(ticker=ticker, direction=direction_norm,
+                    target_position=target_position, confidence=confidence, reason=reason or '等待持仓交收',
+                    defer_code='settlement_pending', existing_id=pending_decision_id,
+                    round_id=round_id, intent_id=intent_id)
+                return {'success': False, 'action': 'pending' if pending_id or conn is None else 'error',
+                        'ticker': ticker, 'blocker_code': 'settlement_pending', 'sellable_shares': available,
+                        'pending_decision_id': pending_id, 'reason': f'可卖{available}股，等待交收后重放原退出裁决'}
 
             if shares_to_sell <= 0:
                 return {
@@ -2818,15 +2840,8 @@ class InvestmentSimulation:
                 price_source=str(detail.get("source", "")),
                 now=now,
                 max_price_age_days=self.max_trade_price_age_days,
-                stop_loss_pct=(max(self.stop_loss_pct, float(pos.get('strategy_stop_loss_pct')))
-                               if pos.get('strategy_stop_loss_pct') is not None
-                               else self.stop_loss_pct),
-                take_profit_pct=(min(self.take_profit_pct, float(pos.get('strategy_take_profit_pct')))
-                                 if pos.get('strategy_take_profit_pct') is not None
-                                 else self.take_profit_pct),
-                max_holding_days=(min(self.max_holding_days, int(pos.get('holding_period_days')))
-                                  if pos.get('holding_period_days') is not None
-                                  else self.max_holding_days),
+                **position_limits(pos, stop_loss_pct=self.stop_loss_pct, take_profit_pct=self.take_profit_pct,
+                                  max_holding_days=self.max_holding_days),
             )
             pos["last_reviewed_at"] = now.isoformat()
             pos["review_status"] = review.action

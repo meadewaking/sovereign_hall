@@ -180,6 +180,31 @@ async def test_investment_contract_is_persisted_and_normalized(tmp_path):
         await db.close()
 
 
+async def test_prediction_anchors_signed_contract_to_fresh_33_yuan_quote(tmp_path):
+    market = Market()
+    market.price = 33.14
+    db, sim = await make_account(tmp_path, market=market)
+    try:
+        state = await ResearchRoundCoordinator(db).start(base_topic='契约边界', research_objective='预测锚定')
+        recorder = DecisionRecorder(db.db_path)
+        key = await recorder.record_decision(ticker='002415', decision='long', confidence=.8, target_price=12,
+            stop_loss=8, target_unit='percentage_points', round_id=state.id, decision_id='vote', defer_quote_until_execution=True)
+        intent = await sim.create_execution_intent(ticker='002415', direction='long', target_position=.1, confidence=.8,
+            reason='contract fixture', round_id=state.id, decision_id='vote', strategy_stop_loss_pct=-.08, strategy_take_profit_pct=.15)
+        await sim.execute_intent(intent)  # Even an unaffordable entry has an auditable quote.
+        row = await (await db._connection.execute('SELECT status,current_price,target_price,stop_loss,target_unit '
+                                                  'FROM price_predictions WHERE id=?', (key,))).fetchone()
+        assert tuple(row) == ('pending', 33.14, 38.111, 30.4888, 'price')
+        for unit, take, stop, expected in [('price', 38, 8, (38, 8)), ('fraction', .15, .08, (38.111, 30.4888)),
+                                            ('percentage_points', 1, .5, (33.4714, 32.9743))]:
+            key = await recorder.record_decision(ticker='002415', decision='long', confidence=.8, target_price=take,
+                stop_loss=stop, target_unit=unit, entry_price=33.14, round_id=state.id, decision_id=unit)
+            row = await (await db._connection.execute('SELECT target_price,stop_loss FROM price_predictions WHERE id=?', (key,))).fetchone()
+            assert tuple(row) == expected
+    finally:
+        await db.close()
+
+
 @pytest.mark.asyncio
 async def test_event_level_attribution_keeps_unmatched_legacy_sale_visible(tmp_path):
     db, sim = await make_account(tmp_path)

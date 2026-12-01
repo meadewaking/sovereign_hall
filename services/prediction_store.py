@@ -39,6 +39,7 @@ PRICE_PREDICTION_COLUMNS: dict[str, str] = {
     "actual_return": "REAL",
     "round_id": "TEXT",
     "decision_id": "TEXT",
+    "target_unit": "TEXT",
 }
 
 

@@ -374,7 +374,8 @@ async def test_duplicate_index_compaction_preserves_constraints_and_indexed_iden
     with sqlite3.connect(archive.db_path) as check:
         assert compact_document_indexes(check) == ['idx_documents_url', 'idx_documents_content_hash']
         for column in ('url', 'content_hash'):
-            plan = check.execute(f"EXPLAIN QUERY PLAN SELECT id FROM documents WHERE {column}=? AND {column}<>''", ('identity',)).fetchall()
+            plan = check.execute(f"EXPLAIN QUERY PLAN SELECT id FROM documents WHERE {column}=? "
+                                 f"AND {column}<>'' AND version_of IS NULL", ('identity',)).fetchall()
             assert f'ux_documents_{column}' in str(plan)
         assert check.execute('SELECT COUNT(*) FROM documents').fetchone()[0] == 4
         with pytest.raises(sqlite3.IntegrityError):

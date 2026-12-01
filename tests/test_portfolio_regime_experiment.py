@@ -75,6 +75,13 @@ async def frozen(tmp_path, request):
                             target_position=.05, confidence=1, reason="synthetic daily gate seed",
                             idempotency_key="seed_" + ticker)
                         assert (await sim.execute_intent(intent))["action"] == "buy"
+                else:
+                    # Inherited inventory for the exit experiment is settled; a new
+                    # position on the observation day would test a different rule.
+                    prior_day = (datetime.now(ZONE) - timedelta(days=1)).isoformat()
+                    async with db.transaction(immediate=True) as conn:
+                        await conn.execute("UPDATE simulation_trades SET traded_at=?, quote_fetched_at=? "
+                                           "WHERE ticker='512800'", (prior_day, prior_day))
         finally:
             await db.close()
         cases[name] = module.snapshot_account(tmp_path / (name + ".db"))

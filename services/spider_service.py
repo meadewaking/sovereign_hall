@@ -25,7 +25,6 @@ from ..utils import (
     ThreadSafeCounter,
     RateLimiter,
     generate_id,
-    clean_text,
     extract_tickers,
     retry_with_backoff,
 )
@@ -1219,13 +1218,13 @@ class SpiderSwarm:
                             self.deep_fetch(url, extract_full_text=True),
                             timeout=DEEP_FETCH_TIMEOUT
                         )
-                        if full_doc and full_doc.content and len(full_doc.content) > 100:
+                        if full_doc and (full_doc.metadata.get('original_format') or len(full_doc.content) > 100):
                             return Doc(
                                 id=generate_id('doc'),
                                 title=title or full_doc.title,
-                                content=full_doc.content[:MAX_STORED_CONTENT_CHARS],
-                                url=url,
-                                source='duckduckgo',
+                                content=full_doc.content,
+                                url=full_doc.url,
+                                source=full_doc.source,
                                 metadata=dict(full_doc.metadata),
                                 sector=self._infer_sector(query),
                                 keywords=[query],
@@ -1314,6 +1313,8 @@ class SpiderSwarm:
         Returns:
             文档对象或None
         """
+        if not self.network_enabled:
+            return None
         # 速率限制
         wait_time = self.rate_limiter.acquire()
         if wait_time > 0:
@@ -1329,35 +1330,46 @@ class SpiderSwarm:
 
                 resp = await self.client.get(url, headers=headers, follow_redirects=True)
                 resp.raise_for_status()
-
-                # 手动检测编码，避免httpx兼容性
-                content_type = resp.headers.get('content-type', '')
-                if 'charset=' in content_type:
-                    charset = content_type.split('charset=')[-1].split(';')[0].strip()
-                    resp.encoding = charset
+                final_url = str(resp.url)
+                location = urlparse(final_url)
+                media = resp.headers.get('content-type', '').split(';', 1)[0].lower()
+                html = ''
+                original_format = None
+                title = location.path.rsplit('/', 1)[-1] or final_url
+                if media == 'application/pdf' or location.path.lower().endswith('.pdf'):
+                    if location.scheme != 'https' or location.hostname not in ('www.efunds.com.cn', 'cdn.efunds.com.cn'):
+                        return None
+                    from .issuer_filings import extract_pages
+                    pages = await asyncio.to_thread(extract_pages, resp.content)
+                    content = '\n'.join(pages)
+                    original_format = 'manager_pdf'
+                elif media == 'text/csv' or location.path.lower().endswith('.csv'):
+                    try:
+                        content = resp.content.decode(resp.charset_encoding or 'utf-8-sig').removeprefix('\ufeff')
+                    except UnicodeDecodeError:
+                        content = resp.content.decode('gb18030')
+                    if location.scheme == 'https' and location.hostname in ('www.csindex.com.cn', 'oss-ch.csindex.com.cn'):
+                        original_format = 'index_csv'
                 else:
-                    # 尝试检测HTML中的编码声明
-                    import re
-                    match = re.search(r'<meta[^>]+charset=["\']?([^"\'\s]+)', resp.text, re.I)
-                    if match:
-                        resp.encoding = match.group(1)
+                    if not resp.charset_encoding:
+                        match = re.search(rb'<meta[^>]+charset=["\']?([\w-]+)', resp.content[:8192], re.I)
+                        resp.encoding = match[1].decode('ascii') if match else 'utf-8'
+                    html = resp.text
+                    if extract_full_text:
+                        doc = ReadabilityDocument(html)
+                        title = doc.title() or final_url
+                        soup = BeautifulSoup(doc.summary(), 'html.parser')
                     else:
-                        resp.encoding = 'utf-8'
+                        soup = BeautifulSoup(html, 'html.parser')
+                        title = soup.title.get_text(strip=True) if soup.title else final_url
+                    content = soup.get_text(separator='\n').strip()
 
-                if extract_full_text:
-                    # 使用readability提取正文
-                    doc = ReadabilityDocument(resp.text)
-                    content = BeautifulSoup(doc.summary(), 'html.parser').get_text(separator='\n')
-                    content = clean_text(content)
-
-                    title = doc.title() or url
-                else:
-                    soup = BeautifulSoup(resp.text, 'html.parser')
-                    title = soup.title().get_text(strip=True) if soup.title() else url
-                    content = soup.get_text(separator='\n')
-                    content = clean_text(content)
-
-                # 提取股票代码
+                metadata = source_time_metadata(html=html, url=location._replace(query='', fragment='').geturl())
+                if original_format:
+                    if len(content) > MAX_STORED_CONTENT_CHARS:
+                        return None  # A partial last line can change a field's value.
+                    from .evidence_time import original_time_metadata
+                    metadata = original_time_metadata(metadata, original_format, content)
                 tickers = extract_tickers(title + ' ' + content)
 
                 sector = self._infer_sector(content)
@@ -1366,9 +1378,9 @@ class SpiderSwarm:
                     id=generate_id('doc'),
                     title=title[:500],  # 限制标题长度
                     content=content[:MAX_STORED_CONTENT_CHARS],
-                    url=url,
-                    source=self._extract_domain(url),
-                    metadata=source_time_metadata(html=resp.text, url=url),
+                    url=final_url,
+                    source=self._extract_domain(final_url),
+                    metadata=metadata,
                     sector=sector,
                     keywords=tickers,
                 )

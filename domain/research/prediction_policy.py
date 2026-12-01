@@ -1,94 +1,41 @@
-"""Pure policy helpers for durable, price-free prediction creation."""
-
+"""Price barriers for a declared unit and a real entry quote."""
 from __future__ import annotations
 
+import math
 
 HOLD_NEUTRAL_BAND = 0.05
 
 
-def normalize_prediction_price_targets(
-    *,
-    decision: str,
-    entry_price: float,
-    target_price: float,
-    stop_loss: float,
-) -> tuple[float, float]:
-    """Resolve percentage-like proposal targets against a real quote."""
-    direction = (decision or "").lower()
-    if direction in ("hold", "neutral", "watch", "观望"):
-        return (
-            round(entry_price * (1 + HOLD_NEUTRAL_BAND), 4),
-            round(entry_price * (1 - HOLD_NEUTRAL_BAND), 4),
-        )
+def normalize_prediction_price_targets(*, decision: str, entry_price: float,
+                                      target_price: float, stop_loss: float, unit: str,
+                                      contract_take=None, contract_stop=None) -> tuple[float, float]:
+    entry = float(entry_price)
+    direction = decision.lower()
+    if not math.isfinite(entry) or entry <= 0:
+        raise ValueError('positive finite entry price required')
+    if direction in ('hold', 'neutral', 'watch', '观望'):
+        return round(entry * (1 + HOLD_NEUTRAL_BAND), 4), round(entry * (1 - HOLD_NEUTRAL_BAND), 4)
+    if direction not in ('buy', 'long', 'sell', 'short'):
+        raise ValueError('unsupported prediction direction')
+    sign = -1 if direction in ('sell', 'short') else 1
 
-    if (
-        target_price > 1
-        and stop_loss > 1
-        and target_price <= 100
-        and stop_loss <= 100
-        and (
-            (
-                direction in ("sell", "short")
-                and target_price < entry_price < stop_loss
-            )
-            or (
-                direction not in ("sell", "short")
-                and stop_loss < entry_price < target_price
-            )
-        )
-        and (
-            abs(target_price - entry_price) / entry_price > 0.3
-            or abs(entry_price - stop_loss) / entry_price > 0.3
-        )
-    ):
-        if direction in ("sell", "short"):
-            return (
-                round(entry_price * (1 - target_price / 100), 4),
-                round(entry_price * (1 + stop_loss / 100), 4),
-            )
-        return (
-            round(entry_price * (1 + target_price / 100), 4),
-            round(entry_price * (1 - stop_loss / 100), 4),
-        )
-
-    def as_take_profit(value: float) -> float:
-        if value <= 0:
-            return entry_price * (
-                0.92 if direction in ("sell", "short") else 1.08
-            )
-        if value <= 1:
-            return entry_price * (
-                1 - value if direction in ("sell", "short") else 1 + value
-            )
-        if direction in ("sell", "short") and value >= entry_price:
-            return entry_price * (1 - value / 100)
-        if direction not in ("sell", "short") and value <= entry_price:
-            return entry_price * (1 + value / 100)
-        if entry_price < 10 and value > entry_price * 3 and value <= 100:
-            return entry_price * (
-                1 - value / 100
-                if direction in ("sell", "short")
-                else 1 + value / 100
-            )
+    def barrier(raw, contract, side):
+        if contract is not None:
+            # Execution contracts store signed price returns (+take, -stop) for longs.
+            change = float(contract)
+            if change * side <= 0:
+                raise ValueError('invalid signed contract return')
+            value = entry * (1 + sign * change)
+        elif unit == 'price':
+            value = float(raw)
+        elif unit in ('percentage_points', 'fraction'):
+            change = abs(float(raw)) / (100 if unit == 'percentage_points' else 1)
+            value = entry * (1 + sign * side * change)
+        else:
+            raise ValueError('prediction barrier unit is not specified')
+        value = round(value, 4)
+        if not math.isfinite(value) or value <= 0 or (value - entry) * sign * side <= 0:
+            raise ValueError('invalid prediction barrier')
         return value
 
-    def as_stop(value: float) -> float:
-        if value <= 0:
-            return entry_price * (
-                1.05 if direction in ("sell", "short") else 0.95
-            )
-        if value <= 1:
-            return entry_price * (
-                1 + value if direction in ("sell", "short") else 1 - value
-            )
-        if direction in ("sell", "short") and value <= entry_price:
-            return entry_price * (1 + value / 100)
-        if direction not in ("sell", "short") and value >= entry_price:
-            return entry_price * (1 - value / 100)
-        if entry_price < 10 and value > entry_price:
-            return entry_price * (
-                1.05 if direction in ("sell", "short") else 0.95
-            )
-        return value
-
-    return round(as_take_profit(target_price), 4), round(as_stop(stop_loss), 4)
+    return barrier(target_price, contract_take, 1), barrier(stop_loss, contract_stop, -1)

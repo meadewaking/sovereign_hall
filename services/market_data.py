@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
-from ..domain.portfolio.instruments import is_etf_ticker, normalize_ticker
+from ..domain.portfolio.instruments import (InstrumentIdentity, InstrumentKind, Market,
+                                            SHANGHAI_COMPOSITE_INDEX, is_etf_ticker, normalize_ticker)
 from ..domain.portfolio.quote_freshness import MARKET_ZONE, is_fresh_quote, quote_age_seconds, retrieved_after
 from .exchange_calendar import ExchangeCalendar, load_exchange_calendar
 from ..utils import sync_retry_with_backoff
@@ -117,6 +118,8 @@ class MarketDataService:
 
     @staticmethod
     def normalize_ticker(ticker: str) -> str:
+        if isinstance(ticker, InstrumentIdentity):
+            return ticker.code
         return normalize_ticker(ticker)
 
     _SUPPORTED_PREFIXES = (
@@ -143,6 +146,8 @@ class MarketDataService:
 
     @classmethod
     def infer_market(cls, ticker: str) -> Optional[str]:
+        if isinstance(ticker, InstrumentIdentity):
+            return ticker.market.value if ticker.market in (Market.SH, Market.SZ) else None
         code = cls.normalize_ticker(ticker)
         if not code.isdigit() or len(code) != 6:
             return None
@@ -642,7 +647,8 @@ class MarketDataService:
             return []
 
         code = self.normalize_ticker(ticker)
-        cache_key = code if adjustment == "qfq" else code + ":raw"
+        key = ticker.symbol + ':' + ticker.kind.value if isinstance(ticker, InstrumentIdentity) else code
+        cache_key = key if adjustment == "qfq" else key + ":raw"
         cached = self._ohlc_negative_cache.get(cache_key)
         if cached:
             expiry, reason = cached
@@ -708,11 +714,11 @@ class MarketDataService:
             tencent_bars, tencent_permanent = await self._fetch_tencent_ohlc(
                 ticker, start_s, end_s, adjustment="raw")
         if tencent_bars:
-            return self._decorate_bars(tencent_bars, "tencent_ohlc_qfq")
+            return self._decorate_bars(tencent_bars, "tencent_ohlc_" + adjustment)
 
         akshare_bars, akshare_permanent = (
             await self._fetch_akshare_ohlc(ticker, start_s, end_s)
-            if adjustment == "qfq" else ([], False))
+            if adjustment == "qfq" and not isinstance(ticker, InstrumentIdentity) else ([], False))
         if akshare_bars:
             return self._decorate_bars(akshare_bars, "akshare_ohlc_qfq")
 
@@ -795,26 +801,24 @@ class MarketDataService:
         """
         start_day = datetime.strptime(self._format_date(start), '%Y%m%d').date()
         end_day = datetime.strptime(self._format_date(end or datetime.now(MARKET_ZONE)), '%Y%m%d').date()
-        if start_day.year == end_day.year:
-            calendar = self._get_exchange_calendar(start_day.year)
-            if calendar is not None:
-                return calendar.rows(start_day, end_day)
-
-        from ..domain.portfolio.instruments import (
-            SHANGHAI_COMPOSITE_INDEX,
-            InstrumentIdentity,
-        )
+        if end_day < start_day:
+            raise ValueError('calendar end precedes start')
+        if start_day.year != end_day.year:
+            rows = []
+            for year in range(start_day.year, end_day.year + 1):
+                rows.extend(await self.get_trading_calendar(max(start_day, date(year, 1, 1)),
+                    min(end_day, date(year, 12, 31)), index_identity=index_identity))
+            return rows
+        calendar = self._get_exchange_calendar(start_day.year)
+        if calendar is not None:
+            return calendar.rows(start_day, end_day)
 
         identity = index_identity or SHANGHAI_COMPOSITE_INDEX
-        if not isinstance(identity, InstrumentIdentity):
-            identity = InstrumentIdentity(
-                code=str(getattr(identity, "code", "000001")),
-                market=str(getattr(identity, "market", "sh")),
-                kind=str(getattr(identity, "kind", "index")),
-            )
+        if not isinstance(identity, InstrumentIdentity) or identity.kind != InstrumentKind.INDEX:
+            raise ValueError('calendar fallback requires an explicit exchange index identity')
         end_value = end or datetime.now()
         # The Shanghai Composite Index trades under the SH secid prefix.
-        bars = await self.get_ohlc(identity.code, start, end_value)
+        bars = await self.get_ohlc(identity, start, end_value, adjustment='raw')
         fetched_at = datetime.now().isoformat()
         observed_open: list[dict[str, Any]] = []
         for bar in bars:

@@ -106,3 +106,18 @@ def test_observed_bars_cannot_overwrite_verified_open_closed_calendar(tmp_path):
                                           'source': 'observed_index_bars'}]) == 0
     with sqlite3.connect(path) as c:
         assert c.execute('SELECT * FROM trading_calendar ORDER BY trade_date').fetchall() == before
+
+
+async def test_cross_year_fallback_requests_the_index_on_its_own_exchange(monkeypatch):
+    from sovereign_hall.domain.portfolio.instruments import SHANGHAI_COMPOSITE_INDEX
+    from unittest.mock import AsyncMock
+    market = MarketDataService()
+    try:
+        observed = AsyncMock(return_value=[{'date': '2025-12-31'}])
+        monkeypatch.setattr(market, 'get_ohlc', observed)
+        calendar = await market.get_trading_calendar('2025-12-31', '2026-01-02')
+        observed.assert_awaited_once_with(SHANGHAI_COMPOSITE_INDEX, date(2025,12,31), date(2025,12,31), adjustment='raw')
+        assert market.eastmoney_secid(SHANGHAI_COMPOSITE_INDEX) == '1.000001'
+        assert [r['source_kind'] for r in calendar] == ['index', 'exchange_calendar', 'exchange_calendar']
+    finally:
+        await market.close()

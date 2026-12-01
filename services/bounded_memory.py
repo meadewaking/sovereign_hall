@@ -30,13 +30,14 @@ def byte_cost(value, *metadata):
 
 
 def outcome(memory):
-    if memory.get('status') == 'failed' or memory.get('failure_reason'):
+    if memory.get('status') == 'failed':
         return 'failure'
     predictions = memory.get('predictions', [])
-    if any((p.get('result') in ('incorrect', 'wrong', 'partial', 'failed') or p.get('is_correct') in (0, False))
+    if any((p.get('result') in ('incorrect', 'wrong', 'partial', 'failed', 'no_hit') or p.get('is_correct') in (0, False))
            and p.get('status') == 'validated' for p in predictions):
         return 'counterexample'
-    if any(p.get('status') not in ('validated', 'expired', 'cancelled', 'execution_rejected') for p in predictions):
+    if any(p.get('status') not in ('validated', 'expired', 'cancelled', 'execution_rejected')
+           or (p.get('status') == 'validated' and p.get('result') in ('unknown', None)) for p in predictions):
         return 'uncertain'
     if any((p.get('result') in ('correct', 'success') or p.get('is_correct') in (1, True))
            and p.get('status') == 'validated' for p in predictions):
@@ -49,7 +50,7 @@ def outcome(memory):
 def episode_stub(memory, locator, available_at):
     """Search hints are whole source fields; retrieval restores full memory."""
     hints = []
-    if memory.get('failure_reason') and len(str(memory['failure_reason']).encode()) <= 512:
+    if memory.get('status') == 'failed' and memory.get('failure_reason') and len(str(memory['failure_reason']).encode()) <= 512:
         hints.append(memory['failure_reason'])
     for item in memory.get('conclusions', []) + memory.get('reflections', []):
         for field in ('conclusion', 'risks', 'lessons_learned', 'ticker'):

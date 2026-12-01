@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 from ..domain.common.ids import new_id
 from ..domain.portfolio.quote_freshness import is_fresh_quote, quote_age_seconds, retrieved_after
 from ..domain.research import normalize_prediction_price_targets
+from ..infrastructure.sqlite.trading_rules import exchange_date, execution_profile, sellable_shares
 
 
 class DailyTradeLimitReached(RuntimeError):
@@ -219,8 +220,11 @@ class AtomicSimulationExecutor:
                     f"today already reached {self.max_daily_trades} simulated fills"
                 )
 
+            if request.intent_id:
+                await self._validate_intent_quote(conn, request)
             await self._validate_transition(conn, request)
-            await self._validate_intent_quote(conn, request)
+            if not request.intent_id:
+                raise InvalidAccountTransition('matching executable price-free intent required')
 
             await conn.execute(
                 """
@@ -624,6 +628,12 @@ class AtomicSimulationExecutor:
         after[request.ticker] = after.get(request.ticker, 0) + delta
         if after[request.ticker] < 0:
             raise InvalidAccountTransition("sell exceeds durable position")
+        profile = await execution_profile(conn, request.ticker, policy.get('min_unit', 100))
+        held = before.get(request.ticker, 0)
+        if profile.order_quantity(request.shares, liquidating=held if delta < 0 else None) != request.shares:
+            raise InvalidAccountTransition('invalid security order size')
+        if delta < 0 and request.shares > await sellable_shares(conn, profile, held, exchange_date(request.quote_fetched_at)):
+            raise InvalidAccountTransition('sell exceeds settled inventory')
         after = {ticker: shares for ticker, shares in after.items() if shares > 0}
         supplied = {ticker: int(pos["shares"]) for ticker, pos in request.new_positions.items() if pos["shares"] > 0}
         cash_delta = (-request.gross_amount if delta > 0 else request.gross_amount) - request.total_fee
@@ -1094,7 +1104,8 @@ async def _anchor_deferred_prediction(
         """
         SELECT prediction.id, prediction.direction,
                prediction.target_price, prediction.stop_loss,
-               prediction.round_id
+               prediction.round_id, prediction.target_unit,
+               intent.strategy_take_profit_pct, intent.strategy_stop_loss_pct
         FROM execution_intents intent
         JOIN price_predictions prediction
           ON prediction.decision_id = intent.decision_id
@@ -1113,16 +1124,20 @@ async def _anchor_deferred_prediction(
         return None
 
     prediction_id = str(row[0])
-    target_price, stop_loss = normalize_prediction_price_targets(
-        decision=str(row[1] or "hold"),
-        entry_price=float(price),
-        target_price=float(row[2] or 0.0),
-        stop_loss=float(row[3] or 0.0),
-    )
+    try:
+        target_price, stop_loss = normalize_prediction_price_targets(
+            decision=str(row[1]), entry_price=price, target_price=row[2], stop_loss=row[3],
+            unit=row[5], contract_take=row[6], contract_stop=row[7])
+    except (ValueError, TypeError):
+        # A legacy prediction without provable units must not block an approved fill.
+        await conn.execute("UPDATE price_predictions SET status='unjudgeable', result='unknown', "
+                           "actual_hit_type='invalid_barrier_contract' WHERE id=? AND status='awaiting_entry_quote'",
+                           (prediction_id,))
+        return None
     cursor = await conn.execute(
         """
         UPDATE price_predictions
-        SET current_price = ?, target_price = ?, stop_loss = ?,
+        SET current_price = ?, target_price = ?, stop_loss = ?, target_unit = 'price',
             status = 'pending', entry_date = ?, quote_source = ?,
             quote_fetched_at = ?
         WHERE id = ? AND status = 'awaiting_entry_quote'
@@ -1163,6 +1178,8 @@ async def _anchor_deferred_prediction(
                         "prediction_id": prediction_id,
                         "provider": quote_provider,
                         "quote_snapshot_id": quote_snapshot_id,
+                        "input_unit": row[5], "contract_take": row[6], "contract_stop": row[7],
+                        "target_price": target_price, "stop_price": stop_loss,
                         "ticker": ticker,
                     },
                     ensure_ascii=False,

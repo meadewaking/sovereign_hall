@@ -19,6 +19,7 @@ MEANINGS = {
     "neutral_band_both_sides": "同根日线穿越中性带两侧，路径先后不明",
     "target": "该方向的价格目标被触及",
     "stop_loss": "该方向的价格止损边界被触及",
+    "expired_no_barrier": "完整窗口内未触及目标价或止损价",
 }
 
 
@@ -57,7 +58,7 @@ def prediction_feedback(row, *, as_of=None):
                 outcome="unresolved", interpretation="尚无可用的已验证价格路径结果",
                 underlying_price_return=None, thesis_verdict="not_evaluated",
                 realized_net_account_return=None)
-    if row.get("status") != "validated" or row.get("result") not in {"correct", "wrong", "partial"}:
+    if row.get("status") != "validated" or row.get("result") not in {"correct", "wrong", "partial", "no_hit"}:
         return card
     if validated is None:
         card.update(outcome="legacy_outcome_only", interpretation="旧记录缺少验证时间；保留原标签，不认定已观察到价格结果")
@@ -68,7 +69,7 @@ def prediction_feedback(row, *, as_of=None):
     hit = str(row.get("actual_hit_type") or "")
     expected = ({"missed_upside": "wrong", "avoided_downside": "correct",
                  "neutral_band_held": "correct", "neutral_band_both_sides": "partial"}
-                if normalized == "hold" else {"target": "correct", "stop_loss": "wrong"}
+                if normalized == "hold" else {"target": "correct", "stop_loss": "wrong", "expired_no_barrier": "no_hit"}
                 if normalized in {"long", "short"} else {})
     if hit not in expected:
         card.update(outcome="legacy_outcome_only", interpretation="仅有旧结果标签，缺少可解释的动作与触发类型")

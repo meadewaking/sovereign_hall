@@ -275,10 +275,10 @@ async def test_cached_exit_stays_durable_then_same_intent_recovers_once(tmp_path
     market = Market()
     db, sim = await account(tmp_path, market)
     try:
-        assert (await sim.execute_trade('510300', 'long', .1, confidence=.8))['action'] == 'buy'
-        cached = quote()
+        assert (await sim.execute_trade('511880', 'long', .1, confidence=.8))['action'] == 'buy'
+        cached = quote(ticker='511880')
         market.get_current_quote = AsyncMock(return_value=cached)
-        intent = await sim.create_execution_intent(ticker='510300', direction='sell',
+        intent = await sim.create_execution_intent(ticker='511880', direction='sell',
             target_position=0, reason='protective exit', idempotency_key='exit')
         assert (await sim.execute_intent(intent))['action'] == 'pending'
         assert len(await rows(db, 'simulation_trades')) == len(await rows(db, 'quote_snapshots')) == 1
@@ -335,5 +335,60 @@ async def test_atomic_fill_without_durable_intent_is_rejected(tmp_path):
             await AtomicSimulationExecutor(db).commit(request)
         assert await rows(db,'simulation_trades') == []
         assert await rows(db,'quote_snapshots') == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize('ticker,price,expected', [('688981', 10, 0), ('688981', 4.97, 201), ('600519', 10, 100)])
+async def test_fee_and_lot_edges_match_preflight_and_durable_fill(tmp_path, ticker, price, expected):
+    from sovereign_hall.services.decision_comparison import preflight
+    market = Market()
+    async def priced(code):
+        return quote(ticker=code, price=price)
+    market.get_current_quote = priced
+    db, sim = await account(tmp_path, market)
+    decision = dict(ticker=ticker, direction='long', confidence=.8, target_position=.1)
+    packet = dict(account=dict(cash=10000, total_assets=10000, positions={}, valuation_complete=True),
+                  policy=sim.config, proposal=dict(ticker=ticker, screening_quote={'price': price}))
+    try:
+        accepted, _ = preflight(decision, packet)
+        assert bool(accepted) == bool(expected)
+        result = await sim.execute_trade(ticker, 'long', .1, confidence=.8)
+        assert result.get('shares', 0) == expected and len(await rows(db, 'simulation_trades')) == bool(expected)
+    finally:
+        await db.close()
+
+
+async def test_stock_exit_waits_for_settlement_and_reuses_intent_with_new_quote(tmp_path):
+    market = Market()
+    db, sim = await account(tmp_path, market)
+    try:
+        bought = await sim.execute_trade('600519', 'long', .1, confidence=.8)
+        intent = await sim.create_execution_intent(ticker='600519', direction='sell', target_position=0,
+                                                  reason='full exit', idempotency_key='tplus1-exit')
+        held = sim.positions['600519']['shares']
+        assert (await sim.execute_intent(intent))['blocker_code'] == 'settlement_pending'
+        assert (await sim.replay_pending_decisions())['attempted'] == 0
+        # Direct lower-level commit must independently reject a same-session sale.
+        q = quote(ticker='600519')
+        request = TradeCommitRequest(ticker='600519', direction='sell', shares=held, price=1, gross_amount=held,
+            commission=0, stamp_duty=0, slippage_cost=0, total_fee=0, reason='fixture', quote_provider=q['source'],
+            quote_fetched_at=q['fetched_at'], quote_quoted_at=q['quoted_at'], new_cash=sim.cash + held,
+            new_positions={}, idempotency_key='tplus1-exit', intent_id=intent)
+        with pytest.raises(InvalidAccountTransition, match='settled inventory'):
+            await AtomicSimulationExecutor(db).commit(request)
+        assert len(await rows(db, 'simulation_trades')) == 1
+        yesterday = (datetime.now(MARKET_ZONE) - timedelta(days=1)).isoformat()
+        async with db.transaction() as conn:
+            await conn.execute('UPDATE simulation_trades SET quote_fetched_at=?,traded_at=? WHERE id=?',
+                               (yesterday, yesterday, bought['trade_id']))
+            await conn.execute('UPDATE simulation_pending_decisions SET updated_at=? WHERE intent_id=?', (yesterday, intent))
+        async def new_price(code):
+            return quote(ticker=code, price=1.10)
+        market.get_current_quote = new_price
+        assert (await sim.replay_pending_decisions())['executed_sells'] == 1
+        sale = (await rows(db, 'simulation_trades'))[-1]
+        assert sale['intent_id'] == intent and sale['shares'] == held and sale['price'] == 1.10
+        assert not sim.positions and (await sim.execute_intent(intent))['action'] == 'already_executed'
     finally:
         await db.close()

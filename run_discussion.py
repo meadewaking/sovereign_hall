@@ -26,7 +26,8 @@ project_root = Path(__file__).parent
 sys.path.insert(0, str(project_root.parent))
 
 # 配置日志系统
-log_dir = project_root / "data" / "logs"
+from sovereign_hall.core import DATA_DIR as runtime_data_dir
+log_dir = runtime_data_dir / "logs"
 log_dir.mkdir(parents=True, exist_ok=True)
 
 # 日志文件：按日期命名 + 轮转
@@ -370,7 +371,7 @@ def build_deployment_evidence_queries(docs: list, ticker_limit: int = 3) -> List
 
 
 def merge_documents_prefer_richer(primary: list, additions: list) -> list:
-    """Merge by URL/id and retain the longer fetched body for the same source."""
+    """Prefer the parsed original over a snippet, then use the longer body."""
     merged = list(primary)
     key_to_index: Dict[str, int] = {}
     for index, doc in enumerate(merged):
@@ -388,7 +389,9 @@ def merge_documents_prefer_richer(primary: list, additions: list) -> list:
             continue
         existing_content = str(getattr(merged[existing_index], "content", "") or "")
         new_content = str(getattr(doc, "content", "") or "")
-        if len(new_content) > len(existing_content):
+        existing_original = bool((getattr(merged[existing_index], 'metadata', {}) or {}).get('original_format'))
+        new_original = bool((getattr(doc, 'metadata', {}) or {}).get('original_format'))
+        if (new_original, len(new_content)) > (existing_original, len(existing_content)):
             merged[existing_index] = doc
     return merged
 
@@ -1607,7 +1610,7 @@ async def stage1_mass_search(
     query_policy = research_config.get('query_selection_policy', 'legacy')
     research_feedback = []
     feedback_status = 'disabled'
-    if query_policy == FEEDBACK_QUERY_POLICY and deployment_research and round_coordinator:
+    if query_policy == FEEDBACK_QUERY_POLICY and round_coordinator:
         try:
             research_feedback = await load_topic_research_gaps(
                 round_coordinator.db_service, raw_topic_head, as_of=research_as_of,
@@ -1633,7 +1636,7 @@ async def stage1_mass_search(
     # full count.  Other research keeps the generated-query-first order.
     all_queries, selection_audit = select_research_queries(
         queries, extra_queries, count=query_count, deployment=deployment_research,
-        policy=query_policy,
+        policy=query_policy, has_feedback=bool(research_feedback),
         generation_mode=query_gen.last_validation_report.get('generation_mode', 'fallback'),
     )
 
@@ -2688,7 +2691,21 @@ COMMITTEE_DECISION_BOUNDARIES = """
 - 必须区分“事实反证”与“尚未取得数据”。前者可投HOLD/SHORT；后者写入补证队列，但不能伪称事实已经证伪。
 - 非本角色能力圈且没有独立新增证据时投abstain，不得用HOLD代替弃权。abstain参与出席法定人数，但不计入方向票。
 - 风险控制使用标的筛选、分散、仓位上限、止损止盈和期限。缺少合格机会时可以HOLD；投入目标不能代替单标的风险预算。
+- 比较按当前预算投资此标的与继续持币、保留现仓的结果。指出哪一条证据足以改变这个选择，以及应在什么披露或价格条件出现后复核。
 """.strip()
+
+
+def portfolio_choice_context(assets, as_of):
+    """Bound the research view to observed cash and holdings, including incomplete valuations."""
+    if not isinstance(assets, dict) or not isinstance(assets.get('positions'), dict):
+        return '本轮账户快照不可用。组合比较保留未知。'
+    positions = assets['positions']
+    holdings = [{'ticker': ticker, 'shares': position.get('shares')} for ticker, position in sorted(positions.items())]
+    snapshot = {'as_of': as_of, 'cash': assets.get('cash'), 'holdings': holdings[:20],
+                'holding_count': len(holdings), 'valuation_complete': bool(assets.get('valuation_complete')),
+                'total_assets': assets.get('total_assets') if assets.get('valuation_complete') else None}
+    return ('【本轮账户与投资选择】' + json.dumps(snapshot, ensure_ascii=False) +
+            '\n把拟议行动与持币、保留现仓比较。说明扣费后优势所依赖的事实、反证及下一次可核验的时点。')
 
 
 def format_security_snapshot(snapshot: Dict[str, Any]) -> List[str]:
@@ -3873,10 +3890,12 @@ async def supplement_model_evidence(llm, spiders, proposal, questions, *, round_
     """Acquire bounded, dated raw sources and persist lineage before re-review."""
     if spiders is None or db_service is None or not round_id:
         return {"status": "source_channel_unavailable", "sources": []}
-    from sovereign_hall.services.evidence_time import document_time_audit
-    from sovereign_hall.application.run_research_round import ResearchRoundCoordinator
-    from sovereign_hall.core.config import get_config
+    queries = await targeted_evidence_queries(llm, proposal, questions)
+    return await persist_supplement_queries(llm, spiders, proposal, questions, queries,
+                                            round_id=round_id, db_service=db_service)
 
+
+async def targeted_evidence_queries(llm, proposal, questions):
     raw_queries = await llm.chat(
         system="针对指定标的和证据问题生成最多3个精确搜索词。只输出JSON字符串数组。",
         user=json.dumps({"ticker": proposal["ticker"], "questions": questions}, ensure_ascii=False),
@@ -3887,7 +3906,14 @@ async def supplement_model_evidence(llm, spiders, proposal, questions, *, round_
         raise ValueError(f"Invalid targeted evidence queries: {raw_queries[:200]!r}")
     if not queries or any(not isinstance(q, str) or not q.strip() for q in queries):
         raise ValueError(f"Invalid targeted evidence queries: {raw_queries[:200]!r}")
-    queries = [f"{proposal['ticker']} {q[:150]}" for q in queries[:3]]
+    return [f"{proposal['ticker']} {q[:150]}" for q in queries[:3]]
+
+
+async def persist_supplement_queries(llm, spiders, proposal, questions, queries, *, round_id, db_service):
+    from sovereign_hall.services.evidence_time import document_time_audit
+    from sovereign_hall.application.run_research_round import ResearchRoundCoordinator
+    from sovereign_hall.core.config import get_config
+
     docs = await spiders.aggressive_search(queries, max_results_per_query=3)
     urls = [str(getattr(doc, "url", "")) for doc in docs[:3]
             if str(getattr(doc, "url", "")).startswith(("http://", "https://"))]
@@ -3922,6 +3948,7 @@ async def stage3_ic_discussion(
     round_id: str | None = None,
     decision_callback: Callable[[Dict[str, Any]], Awaitable[None]] | None = None,
     committee_store: Any = None,
+    comparison_account=None,
 ):
     """阶段3：投委会审议"""
     if not proposals:
@@ -4018,6 +4045,14 @@ async def stage3_ic_discussion(
                                          round_id, committee_proposals)
     for i, proposal in enumerate(committee_proposals):
         ticker = proposal.get('ticker', '')
+        comparison_dir = getattr(llm, 'settings', {}).get('decision_comparison_capture_dir') if comparison_account is not None else None
+        if comparison_dir:
+            try:
+                from sovereign_hall.services.decision_comparison import capture_input
+                capture_input(comparison_dir, round_id, proposal, llm.original_documents(round_id), topic,
+                              comparison_account, get_config().get('simulation', {}))
+            except Exception:
+                logger.exception('Could not capture comparison packet; continuing original committee')
         thesis = proposal.get('thesis', '')
         sector = proposal.get('sector', '')
         review_depth = choose_review_depth(proposal)
@@ -4722,6 +4757,19 @@ async def stage3_ic_discussion(
                     print("      ➖ 死锁复核未通过，保留HOLD并记录具体缺口")
             if getattr(llm, "collaboration_enabled", False) is True:
                 from sovereign_hall.services.model_collaboration import review_committee_decision
+                from sovereign_hall.domain.portfolio.instruments import is_etf_ticker
+                from sovereign_hall.services.etf_evidence_resolution import VERSION as resolution_version
+
+                etf = is_etf_ticker(str(proposal.get('ticker') or ''))
+                resolve_etf = etf and llm.settings.get('etf_evidence_mode') == resolution_version
+                spool = llm.settings.get('etf_evidence_capture_dir') if etf else None
+
+                def capture_request(packet, raw):
+                    from sovereign_hall.services.research_pair_store import capture
+                    try:
+                        capture(spool, packet, raw, sources=llm.original_documents(round_id), settings=llm.settings)
+                    except Exception:
+                        logger.exception('Unable to capture ETF first review; original decision continues')
 
                 async def supplement(questions):
                     results, audit = await execute_durable_committee_stage([{
@@ -4733,10 +4781,24 @@ async def stage3_ic_discussion(
                     }], timeout_seconds=float(llm.settings.get("supplement_timeout_seconds", 120)),
                         stage="ds_targeted_evidence", max_concurrency=1,
                         meeting_store=committee_store, meeting_id=meeting_id,
-                        prompt_version="ds_research_k3_review_v1")
+                         prompt_version=resolution_version if resolve_etf else "ds_research_k3_review_v1")
                     return {**json.loads(results[0]), "stage_audit": audit}
 
                 async def supplement_and_render(questions):
+                    if resolve_etf:
+                        from sovereign_hall.services.etf_evidence_resolution import resolve_etf_supplement
+                        now = datetime.now().astimezone()
+                        async def acquire(queries):
+                            if spiders is None or committee_store is None:
+                                return []
+                            result = await persist_supplement_queries(llm, spiders, proposal, questions, queries,
+                                round_id=round_id, db_service=committee_store.db_service)
+                            return result['sources']
+                        response = await resolve_etf_supplement(llm, questions, proposal=proposal,
+                            base_sources=llm.original_documents(round_id), evidence_cutoff=now.isoformat(),
+                            decision_deadline=(now + timedelta(seconds=float(llm.settings.get('supplement_timeout_seconds', 120)))).isoformat(),
+                            acquire=acquire)
+                        return json.dumps(response, ensure_ascii=False, default=str)
                     response = await supplement_model_evidence(
                         llm, spiders, proposal, questions, round_id=round_id,
                         db_service=getattr(committee_store, "db_service", None),
@@ -4748,6 +4810,7 @@ async def stage3_ic_discussion(
                     execute_stage=execute_durable_committee_stage,
                     meeting_store=committee_store, meeting_id=meeting_id,
                     supplement=supplement, learned_context=learned_context,
+                    on_first_request=capture_request if spool else None, resolution_mode=resolve_etf,
                 )
                 stage_execution_audit.extend(review_audits)
                 full_context = (
@@ -4800,8 +4863,9 @@ async def stage3_ic_discussion(
                         ticker=ticker,
                         decision=committee_decision.get('direction'),
                         confidence=committee_decision.get('confidence', 0.5),
-                        target_price=float(proposal.get('take_profit', 15.0)),
-                        stop_loss=float(proposal.get('stop_loss', 5.0)),
+                        target_price=float(committee_decision.get('take_profit', proposal.get('take_profit', 15.0))),
+                        stop_loss=float(committee_decision.get('stop_loss', proposal.get('stop_loss', 5.0))),
+                        target_unit='percentage_points',
                         discussion_context=(
                             f"{thesis[:500]}\n"
                             f"验证窗口: {expected_days}天。{proposal.get('holding_period_reason', '')[:200]}\n"
@@ -6389,6 +6453,9 @@ async def _main(resources):
     resources.push_async_callback(db_service.close)
     await db_service._init_db()
     await db_service.init_report_tables()
+    from sovereign_hall.services.research_history_repair import repair_history
+    history_repair = await asyncio.to_thread(repair_history, db_path, apply=True)
+    logger.info('Research history integrity check: %s', history_repair)
     round_coordinator = ResearchRoundCoordinator(db_service)
     recovered_rounds = await round_coordinator.recover_abandoned_rounds()
     # PR1.3 — register an immutable policy snapshot once at production start.
@@ -6607,6 +6674,8 @@ async def _main(resources):
                 print(f"\n💤 所有议题都在 {topic_cooldown_hours} 小时冷却期内，休息 {wait_seconds} 秒")
                 await portfolio_maintenance.sleep(wait_seconds, context="topic_cooldown_wait")
                 continue
+            research_assets = None
+            account_as_of = datetime.now().astimezone().isoformat()
             try:
                 research_assets = await simulation.calculate_assets()
                 redeployment_state = await simulation.get_redeployment_state()
@@ -6902,7 +6971,7 @@ async def _main(resources):
                     # 先保存到数据库（批量单事务，避免每条 WAL fsync）
                     try:
                         saved_docs = await portfolio_maintenance.during(asyncio.wait_for(
-                            db_service.add_documents_batch(external_docs),
+                            db_service.add_documents_batch(external_docs, freeze_editions=True),
                             timeout=120,
                         ), context="active_research")
                     except asyncio.TimeoutError:
@@ -6994,16 +7063,15 @@ async def _main(resources):
                         "resolved_source_count_before_limit"
                     ],
                 )
-                # PR1.3 — once sources are linked, the actual evidence input
-                # package is fixed.  Record its content hash so a future
-                # replay can prove it consumed the same inputs.  The hash is
-                # computed over the sorted linked document ids; richer input
-                # packages can extend the payload without breaking callers.
+                # Include both immutable source editions and the ordered texts actually
+                # presented (which can include derived wiki pages).
                 import hashlib as _hashlib
                 import json as _json
 
                 input_payload = {
-                    "linked_document_ids": sorted(linked_document_ids),
+                    "version": 2,
+                    "source_versions": await db_service.document_version_manifest(linked_document_ids),
+                    "presented_texts": [_hashlib.sha256(doc.content.encode()).hexdigest() for doc in docs],
                     "policy_snapshot_id": policy_snapshot_id,
                     "prompt_version": "run_discussion_canonical_v1",
                 }
@@ -7020,6 +7088,7 @@ async def _main(resources):
                     "ResearchInputFrozen",
                     {
                         "input_package_hash": input_package_hash,
+                        "manifest": input_payload,
                         "linked_document_count": len(linked_document_ids),
                         "policy_snapshot_id": policy_snapshot_id,
                     },
@@ -7060,6 +7129,7 @@ async def _main(resources):
                     historical_learning_context,
                     redeployment_context=redeployment_context,
                 )
+                prompt_lessons = portfolio_choice_context(research_assets, account_as_of) + '\n\n' + prompt_lessons
 
                 # 阶段2：深度研报 → 提案
                 proposals = await portfolio_maintenance.during(stage2_deep_research(
@@ -7162,6 +7232,8 @@ async def _main(resources):
                             round_id=active_round_id,
                             decision_callback=persist_committee_decision,
                             committee_store=committee_store,
+                            comparison_account=(await simulation.calculate_assets() if
+                                getattr(llm, 'settings', {}).get('decision_comparison_capture_dir') else None),
                         ), context="active_research")
                         logger.info(f"阶段3完成，讨论长度: {len(discussions)}, 决策数: {len(decisions)}")
                     except Exception as e:
@@ -7265,6 +7337,7 @@ async def _main(resources):
                                 "directional_quorum_required": decision.get("directional_quorum_required"),
                                 "directional_quorum_met": decision.get("directional_quorum_met"),
                                 "evidence_gaps": decision.get("evidence_gaps") or [],
+                                "question_resolution": decision.get("question_resolution"),
                                 "reconsider_if": decision.get("reconsider_if") or [],
                                 "deadlock_review": decision.get("deadlock_review") or {},
                                 "initial_committee_decision": (

@@ -111,7 +111,8 @@ def build_memory(snapshot: dict) -> dict:
         "schema_version": 1, "round_id": r["id"], "topic": r["base_topic"],
         "objective": r["research_objective"], "status": r["status"],
         "completed_at": r["completed_at"], "terminal_code": r.get("terminal_code"),
-        "failure_reason": r.get("terminal_reason"),
+        "terminal_reason": r.get("terminal_reason"),
+        "failure_reason": r.get("terminal_reason") if r['status'] == 'failed' else None,
         "historical_prior": True,
         "conclusions": snapshot["report_conclusions"],
         "reflections": snapshot["reflection_summary"],
@@ -550,7 +551,7 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
         terminal = m.get("terminal_code")
         items = [f"轮次={m['round_id']} | {m['completed_at']} | 议题={m['topic']} | 状态={m['status']}"
                  + (f" | 存档终态={terminal}" if terminal else "")]
-        reason = m.get("failure_reason")
+        reason = m.get("terminal_reason") or m.get("failure_reason")  # pre-repair archives used one field
         if reason and not (terminal and reason.startswith("模拟投资管线已持久化明确终态；")):
             items.append("存档结案说明 " + reason)
         for c in m["conclusions"]:
