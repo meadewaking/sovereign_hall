@@ -11,6 +11,7 @@ import sqlite3
 import time
 from zoneinfo import ZoneInfo
 
+from .compressed_json import unpack_text
 from .storage_archive import ArchiveForgotten, ArchiveStore, canonical_bytes, content_hash
 
 POLICY_VERSION = "lossless_memory_v1"
@@ -38,10 +39,12 @@ def rows(conn, table: str, where: str, params=()) -> list[dict]:
     found = [dict(r) for r in conn.execute(f"SELECT * FROM {table} WHERE {where}", params)]
     if table == "committee_turns":
         # Metabolism stores old parsed outputs packed; snapshots keep the original text.
-        from .compressed_json import unpack_text
         for row in found:
             if "parsed_output_json" in row:
                 row["parsed_output_json"] = unpack_text(row["parsed_output_json"])
+    elif table == "round_events":
+        for row in found:
+            row["payload_json"] = unpack_text(row["payload_json"])
     return found
 
 
@@ -131,6 +134,7 @@ def build_memory(snapshot: dict) -> dict:
 class ProtectionPolicy:
     def __init__(self, conn, *, wiki_root: Path | None = None):
         self.conn = conn
+        conn.create_function('unpack_research_event', 1, unpack_text, deterministic=True)
         deadline = time.monotonic() + 30
         self.conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         self.wiki_root = wiki_root
@@ -191,8 +195,12 @@ class ProtectionPolicy:
                 if column.endswith("_json") and table in {
                     "empirical_observations", "round_events", "experiment_events", "policy_snapshots"
                 }:
+                    reference = f'"{column}"'
+                    if table == 'round_events' and column == 'payload_json':
+                        reference = ("CASE WHEN typeof(payload_json)='blob' "
+                                     "THEN unpack_research_event(payload_json) ELSE payload_json END")
                     if self.conn.execute(
-                        f'SELECT 1 FROM "{table}" WHERE instr("{column}",?)>0 LIMIT 1',
+                        f'SELECT 1 FROM "{table}" WHERE instr({reference},?)>0 LIMIT 1',
                         (json.dumps(str(doc["id"]), ensure_ascii=False),),
                     ).fetchone():
                         reasons.append(f"json_reference:{table}.{column}")

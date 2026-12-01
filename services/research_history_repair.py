@@ -107,8 +107,9 @@ def prediction_corrections(conn, repaired):
         FROM price_predictions p JOIN execution_intents i ON i.round_id=p.round_id AND i.ticker=p.ticker
         AND i.decision_id=p.decision_id AND i.direction IN ('long','buy')
         JOIN round_events e ON e.round_id=p.round_id AND e.event_type='PredictionQuoteAnchored'
-        AND json_extract(e.payload_json,'$.prediction_id')=p.id AND json_extract(e.payload_json,'$.intent_id')=i.id
-        AND json_type(e.payload_json,'$.input_unit') IS NULL
+        AND CASE WHEN e.event_type='PredictionQuoteAnchored' THEN
+            json_extract(e.payload_json,'$.prediction_id')=p.id AND json_extract(e.payload_json,'$.intent_id')=i.id
+            AND json_type(e.payload_json,'$.input_unit') IS NULL END
         WHERE p.direction IN ('long','buy') AND p.current_price>0 AND p.status IN ('pending','validated')
         AND i.strategy_stop_loss_pct IS NOT NULL AND i.strategy_take_profit_pct IS NOT NULL''').fetchall()
     counts = Counter(row['id'] for row in anchored)
@@ -135,7 +136,8 @@ def prediction_corrections(conn, repaired):
             continue
         events = conn.execute("SELECT id,payload_json FROM round_events WHERE round_id=? "
                               "AND event_type='PredictionValidationWindowApplied' "
-                              "AND json_extract(payload_json,'$.prediction_id')=?", (row['round_id'], row['id'])).fetchall()
+                              "AND CASE WHEN event_type='PredictionValidationWindowApplied' THEN "
+                              "json_extract(payload_json,'$.prediction_id') END=?", (row['round_id'], row['id'])).fetchall()
         evidence = {'window_event_ids': [e[0] for e in events]}
         if len(events) == 1 and certified_no_hit(row, json.loads(events[0][1])):
             add(row, dict(result='no_hit', actual_hit_type='expired_no_barrier', accuracy_score=0),

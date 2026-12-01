@@ -824,9 +824,12 @@ class StorageGovernor:
     async def _database_compaction_step(self):
         from .lineage_storage import repack_step
         from .cold_payloads import pack_payloads
+        from .research_event_storage import pack_research_event_history
         from .storage_reclaim import repack_payload_table
         from .storage_archive import ArchiveStore
-        report = {'status':'completed'}
+        # This is lossless and has no dependency on free cold-archive space.
+        report = {'status': 'completed',
+                  'research_event_packing': await storage_worker(pack_research_event_history, self.db_path)}
         until = time.monotonic()+3
         steps=[]
         while True:
@@ -853,13 +856,14 @@ class StorageGovernor:
                     limit=max(1,int(self.db_config.get('cold_payload_batch_rows',400))),budget_seconds=4)
             if not report['payloads']['can_continue']:
                 report['payload_layout']=await storage_worker(repack_payload_table,self.db_path)
-        report['progressed']=(report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
+        report['progressed']=(report['research_event_packing']['events_packed']>0
+            or report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
             or report.get('payloads',{}).get('turns_packed',0)>0
             or report.get('payloads',{}).get('diagnostics_packed',0)>0
             or report.get('payload_layout',{}).get('rows_repacked',0)>0
             or report.get('payload_layout',{}).get('status')=='repacked')
         report['can_continue']=any(report.get(name,{}).get('can_continue',False)
-                                   for name in ('lineage','payloads','payload_layout'))
+                                   for name in ('research_event_packing','lineage','payloads','payload_layout'))
         return report
 
     async def snapshot(
@@ -1175,7 +1179,10 @@ class StorageGovernor:
                             self.knowledge_store._pages_cache = None
                 if db_needed:
                     report.update(await self._database_compaction_step())
-                    if not report.get('payloads',{}).get('can_continue') and report['lineage']['status'] in ('complete','not_applicable'):
+                    packing = report.get('research_event_packing', {})
+                    if (not report.get('payloads', {}).get('can_continue')
+                            and not (packing.get('can_continue') or packing.get('events_packed'))
+                            and report['lineage']['status'] in ('complete', 'not_applicable')):
                         report['research'] = await self._archive_closed_round()
             except Exception as exc:
                 # Archive/checksum/capacity failure retains every hot payload.
@@ -1199,6 +1206,7 @@ class StorageGovernor:
                           or report.get('cache', {}).get('reclaimed_bytes', 0) > 0)
             progressed |= (report.get('lineage',{}).get('copied_rows',0)>0
                            or report.get('lineage',{}).get('verified_rows',0)>0
+                           or report.get('research_event_packing', {}).get('events_packed', 0)>0
                            or report.get('payloads',{}).get('turns_packed',0)>0
                            or report.get('payloads',{}).get('diagnostics_packed',0)>0
                            or report.get('payload_layout',{}).get('rows_repacked',0)>0)
@@ -1210,7 +1218,8 @@ class StorageGovernor:
                             or report.get('research', {}).get('candidates_remaining', 0) > 0
                             or report.get('memory', {}).get('can_continue', False)
                             or report.get('archive_format', {}).get('can_continue', False))
-            can_continue |= report.get('lineage',{}).get('can_continue',False) or report.get('payloads',{}).get('can_continue',False) or report.get('payload_layout',{}).get('can_continue',False)
+            can_continue |= any(report.get(name, {}).get('can_continue', False)
+                                for name in ('research_event_packing', 'lineage', 'payloads', 'payload_layout'))
             report['can_continue'] = can_continue
             if report.get('error') or (not progressed and not can_continue):
                 retry_seconds = 30 if report.get('error') else 3600

@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from .compressed_json import unpack_text
 from .storage_archive import ArchiveForgotten, ArchiveStore, content_hash
 
 # Never forgotten, never rewritten (owner decision, 2026-11-30).
@@ -342,9 +343,11 @@ class MetabolismWorker:
                 if table == 'round_events':
                     for round_id, event_type, length, refs in conn.execute(
                             f'''SELECT round_id,event_type,{size}(payload_json),
-                            CASE WHEN instr(payload_json,'doc_')>0 THEN payload_json END
+                            CASE WHEN typeof(payload_json)='blob' OR instr(payload_json,'doc_')>0 THEN payload_json END
                             FROM round_events WHERE rowid>? AND rowid<=?''', (low, high)):
-                        if refs:
+                        if isinstance(refs, bytes):
+                            refs = unpack_text(refs)
+                        if isinstance(refs, str):
                             self._doc_refs.update(_DOC_ID.findall(refs))
                         if event_type in KEY_EVENTS:
                             self._key_rounds.add(round_id)
@@ -454,10 +457,12 @@ class MetabolismWorker:
                     f'''SELECT id,payload_json FROM round_events WHERE round_id=? AND event_type IN ({marks})
                     AND {size}(payload_json)>=? AND substr(created_at,1,10)<?''',
                     (round_id, *sorted(COMPACTABLE_EVENTS), int(self.config['event_min_bytes']), cutoff_day)):
-                compacted = compact_event_payload(raw, at=at)
-                if compacted is not None:
+                text = unpack_text(raw)
+                compacted = compact_event_payload(text, at=at)
+                stored_bytes = len(raw) if isinstance(raw, bytes) else _utf8(raw)
+                if compacted is not None and _utf8(compacted) < stored_bytes:
                     updates.append(('UPDATE round_events SET payload_json=? WHERE id=? AND payload_json=?',
-                                    (compacted, event_id, raw), _utf8(raw) - _utf8(compacted)))
+                                    (compacted, event_id, raw), stored_bytes - _utf8(compacted)))
         meeting_rows = self._rows.get(('meetings', round_id), [])
         if meeting_rows:
             # Legacy duplicate of the committee record; decision/vote_details stay.

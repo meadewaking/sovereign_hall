@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..services.compressed_json import unpack_text
 from .run_research_round import ResearchRoundCoordinator
 
 
@@ -114,7 +115,7 @@ async def get_system_status(db_service) -> dict[str, Any]:
     ) as cursor:
         time_row = await cursor.fetchone()
     if time_row:
-        time_payload = json.loads(time_row[0])
+        time_payload = json.loads(unpack_text(time_row[0]))
         time_docs = time_payload.get("documents") or []
         evidence_time_context = {
             "contract": time_payload.get("contract"),

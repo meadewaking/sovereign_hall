@@ -8,6 +8,8 @@ from typing import Any, Mapping, Optional
 
 from ..core.config import get_config
 from ..domain.research import ResearchRound, ResearchRoundStatus
+from ..services.compressed_json import unpack_text
+from ..services.research_event_storage import encode_research_event
 
 
 class ResearchRoundCoordinator:
@@ -477,6 +479,8 @@ class ResearchRoundCoordinator:
         ) as cursor:
             event = await cursor.fetchone()
         result["latest_event"] = dict(event) if event else None
+        if result["latest_event"]:
+            result["latest_event"]["payload_json"] = unpack_text(event["payload_json"])
         return result
 
     async def record_event(
@@ -510,6 +514,7 @@ class ResearchRoundCoordinator:
         # broke chronological audits whenever another writer used the local
         # timestamp.  Keep this forward-only: historical rows remain intact.
         created_at = datetime.now().isoformat()
+        payload_json = json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, default=str)
         async with conn.execute(
             "SELECT COALESCE(MAX(sequence), 0) + 1 "
             "FROM round_events WHERE round_id = ?",
@@ -526,7 +531,7 @@ class ResearchRoundCoordinator:
                 round_id,
                 int(row[0] if row else 1),
                 event_type,
-                json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, default=str),
+                encode_research_event(event_type, payload_json),
                 created_at,
             ),
         )
