@@ -155,6 +155,10 @@ def _record_digests(conn, root, fmt):
             for ref in manifest.get('objects', {}).values():
                 found.add(ref)
                 stack.append(ref)
+    elif fmt == 4:
+        # Batch members share existing CAS blobs with other records. A record
+        # owns one reference per distinct digest, even for repeated members.
+        found.update(json.loads(_load_blob(conn, root))['refs'].values())
     return found
 
 
@@ -249,6 +253,14 @@ class ArchiveStore:
             added_bytes = 0
             if not exists or (rewrite_legacy and not cas):
                 root_hash, format_version, blobs = self._blob_plan(kind, value)
+                dependencies = set(blobs)
+                if kind == 'payload_batch' and _meta(conn).get('refs_complete') == '1':
+                    from .archive_batch_storage import shared_batch_plan
+                    plan = shared_batch_plan(conn, value, len(blobs[root_hash][0]), len(raw), page_size)
+                    if plan is not None:
+                        root_hash, format_version = plan.root, 4
+                        blobs = {root_hash: (plan.payload, plan.raw_bytes)}
+                        dependencies = plan.dependencies | {root_hash}
                 missing = {digest: data for digest, data in blobs.items()
                            if not conn.execute('SELECT 1 FROM archive_blobs WHERE digest=?', (digest,)).fetchone()}
                 descriptor = canonical_bytes({'root': root_hash, 'format': format_version})
@@ -279,7 +291,7 @@ class ArchiveStore:
                     rowid = exists[0] if exists else cursor.lastrowid
                     if _refs_counted(_meta(conn), rowid):
                         conn.executemany('INSERT INTO blob_refs VALUES (?,1) ON CONFLICT(digest) '
-                                         'DO UPDATE SET refs=refs+1', [(d,) for d in blobs])
+                                         'DO UPDATE SET refs=refs+1', [(d,) for d in dependencies])
                 if _has_table(conn, 'archive_tombstones'):
                     conn.execute('DELETE FROM archive_tombstones WHERE kind=? AND record_key=? AND revision=?',
                                  (kind, key, revision))
@@ -343,6 +355,9 @@ class ArchiveStore:
                             else ref['inline'] for ref in refs] for name, refs in manifest['collections'].items()},
                             **{name: expand(load(ref)) for name, ref in manifest.get('objects', {}).items()}}
                 value = expand(value)
+            elif cas[1] == 4 and kind == 'payload_batch':
+                value = {'members': {**value['inline'], **{
+                    name: load(digest) for name, digest in value['refs'].items()}}}
             elif cas[1] != 1:
                 raise RuntimeError('Unsupported archive format; restore refused')
             raw = canonical_bytes(value)
@@ -358,6 +373,9 @@ class ArchiveStore:
         path = Path(locator['archive_path'])
         conn = sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True)
         try:
+            # A physical encoding may change between two SELECTs. Read the
+            # descriptor, roots, members and any tombstone from one generation.
+            conn.execute('BEGIN')
             kind, key, revision = locator['kind'], locator['key'], locator['revision']
             for _hop in range(8):
                 try:

@@ -214,6 +214,31 @@ async def test_archive_no_candidates_is_backed_off_instead_of_repeated_scans(sto
     assert len(calls) == 1
 
 
+async def test_full_archive_reclaims_before_copying_more_history(storage, monkeypatch):
+    db, _, _ = storage
+    governor = StorageGovernor(db, db.db_path.parent / 'knowledge')
+    sharing = {'scanned': 2, 'converted': 1, 'can_continue': True}
+
+    async def compact():
+        return {'lineage': {'status': 'complete'}, 'payloads': {'status': 'archive_full'},
+                'archive_batch_sharing': sharing}
+
+    copied = []
+
+    async def copy_round():
+        copied.append(True)
+        return {'evicted_turns': 0}
+
+    monkeypatch.setattr(governor, '_database_compaction_step', compact)
+    monkeypatch.setattr(governor, '_archive_closed_round', copy_round)
+    snap = StorageSnapshot(StoreWatermark(91, 100, .6, .8, .9), StoreWatermark(0, 100, .6, .8, .9), 'now')
+    first = await governor.archive_history(snap)
+    assert first['research']['status'] == 'deferred_cold_capacity' and first['can_continue'] and not copied
+    sharing.update(scanned=0, converted=0, can_continue=False)
+    await governor.archive_history(snap)
+    assert copied == [True]
+
+
 async def test_budget_exhaustion_preserves_online_scan_and_never_enters_offline_backoff(storage, monkeypatch):
     import sovereign_hall.services.wiki_archive as wiki_module
     db, _, _ = storage

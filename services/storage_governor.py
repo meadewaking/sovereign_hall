@@ -847,6 +847,12 @@ class StorageGovernor:
             usage=await asyncio.to_thread(archive.usage)
             stop=float(self.metabolism_config.get('archive_bulk_write_stop_ratio',.90))
             if usage['ratio']>=stop:
+                from .archive_batch_storage import share_archived_batch_members
+                sharing = await storage_worker(share_archived_batch_members, archive)
+                report['archive_batch_sharing'] = sharing
+                if sharing['converted']:
+                    usage = await asyncio.to_thread(archive.usage)
+            if usage['ratio']>=stop:
                 # The archive has its own fixed budget; moving more raw text
                 # into it would only fail. Hot-side metabolism must free room.
                 report['payloads']={'status':'archive_full','can_continue':False,'turns_packed':0,
@@ -857,13 +863,14 @@ class StorageGovernor:
             if not report['payloads']['can_continue']:
                 report['payload_layout']=await storage_worker(repack_payload_table,self.db_path)
         report['progressed']=(report['research_event_packing']['events_packed']>0
+            or report.get('archive_batch_sharing', {}).get('converted', 0)>0
             or report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
             or report.get('payloads',{}).get('turns_packed',0)>0
             or report.get('payloads',{}).get('diagnostics_packed',0)>0
             or report.get('payload_layout',{}).get('rows_repacked',0)>0
             or report.get('payload_layout',{}).get('status')=='repacked')
         report['can_continue']=any(report.get(name,{}).get('can_continue',False)
-                                   for name in ('research_event_packing','lineage','payloads','payload_layout'))
+                                    for name in ('research_event_packing','archive_batch_sharing','lineage','payloads','payload_layout'))
         return report
 
     async def snapshot(
@@ -1183,7 +1190,13 @@ class StorageGovernor:
                     if (not report.get('payloads', {}).get('can_continue')
                             and not (packing.get('can_continue') or packing.get('events_packed'))
                             and report['lineage']['status'] in ('complete', 'not_applicable')):
-                        report['research'] = await self._archive_closed_round()
+                        sharing = report.get('archive_batch_sharing', {})
+                        if report.get('payloads', {}).get('status') == 'archive_full' and sharing.get('can_continue'):
+                            # Both historical copies compete for the same cold
+                            # pages. Reclaim before scanning or copying a round.
+                            report['research'] = {'status': 'deferred_cold_capacity'}
+                        else:
+                            report['research'] = await self._archive_closed_round()
             except Exception as exc:
                 # Archive/checksum/capacity failure retains every hot payload.
                 # Each database helper owns its transaction. Account duty can
@@ -1205,6 +1218,7 @@ class StorageGovernor:
                           or report.get('research', {}).get('evicted_turns', 0) > 0
                           or report.get('cache', {}).get('reclaimed_bytes', 0) > 0)
             progressed |= (report.get('lineage',{}).get('copied_rows',0)>0
+                           or report.get('archive_batch_sharing', {}).get('converted', 0)>0
                            or report.get('lineage',{}).get('verified_rows',0)>0
                            or report.get('research_event_packing', {}).get('events_packed', 0)>0
                            or report.get('payloads',{}).get('turns_packed',0)>0
@@ -1219,7 +1233,7 @@ class StorageGovernor:
                             or report.get('memory', {}).get('can_continue', False)
                             or report.get('archive_format', {}).get('can_continue', False))
             can_continue |= any(report.get(name, {}).get('can_continue', False)
-                                for name in ('research_event_packing', 'lineage', 'payloads', 'payload_layout'))
+                                for name in ('research_event_packing', 'archive_batch_sharing', 'lineage', 'payloads', 'payload_layout'))
             report['can_continue'] = can_continue
             if report.get('error') or (not progressed and not can_continue):
                 retry_seconds = 30 if report.get('error') else 3600
