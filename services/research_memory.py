@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
 import time
+import zlib
 from zoneinfo import ZoneInfo
 
 from .compressed_json import unpack_text
@@ -402,62 +402,90 @@ class ResearchCompactor:
             raise
 
 
-async def _execution_feedback(source_uri, memories, cutoff):
-    """Read atomic execution events published after the selected archive versions."""
-    archived = {m["round_id"]: set(m.get("event_ids") or ()) for m in memories}
-    cards, prediction_status = defaultdict(list), {}
-    if not archived:
-        return cards, prediction_status
+def _execution_card(event_type, event):
+    ticker = event.get("ticker")
+    if not isinstance(ticker, str) or not ticker:
+        return None
+    if event_type == "SimulatedFillCreated":
+        if not all(field in event for field in ("trade_id", "direction", "shares", "total_fee")):
+            return None
+        detail = (f"模拟成交[{event['trade_id']}] | {event['direction']} "
+                  f"{event['shares']}股 | 费用={event['total_fee']}元")
+        if event.get("price") is not None:
+            detail += f" | 成交价={event['price']}元"
+    else:
+        if not event.get("intent_id") or not event.get("blocker_code"):
+            return None
+        detail = f"执行拒绝[{event['intent_id']}] | 阻断={event['blocker_code']}"
+        if event_type == "ExecutionRejectedWithQuote":
+            if event.get("price") is not None:
+                detail += f" | 检查价={event['price']}元"
+            if event.get("quote_snapshot_id"):
+                detail += f" | 行情快照={event['quote_snapshot_id']}"
+        reason = " ".join(str(event.get("reason") or "").split())
+        if 0 < len(reason) <= 180:
+            detail += f" | 原因={reason}"
+    return f"{detail} | 标的={ticker}"
+
+
+async def _execution_feedback(source_uri, memories, topic, cutoff):
+    """Read atomic outcomes even if the round archive is delayed or ranked lower."""
+    selected = {m["round_id"] for m in memories}
+    selected_cards, recent_by_type, prediction_status = [], {}, {}
+    recent_since = datetime.fromisoformat(cutoff) - timedelta(days=14)
+    recent_cutoff = recent_since.isoformat()
+    # The coarse SQL bound includes offsets and legacy Shanghai-local timestamps.
+    earliest_day = (recent_since.date() - timedelta(days=1)).isoformat()
 
     import aiosqlite
     async with aiosqlite.connect(source_uri, uri=True) as conn:
         async with conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_events'") as cur:
             if not await cur.fetchone():
-                return cards, prediction_status
-        placeholders = ",".join("?" for _ in archived)
+                return [], prediction_status
+        placeholders = ",".join("?" for _ in selected) or "NULL"
         async with conn.execute(f"""
-            SELECT id, round_id, event_type, payload_json, created_at FROM round_events
-            WHERE round_id IN ({placeholders}) AND event_type IN (
+            SELECT e.id, e.round_id, e.event_type, e.payload_json, e.created_at, r.base_topic
+            FROM research_rounds r CROSS JOIN round_events e ON e.round_id=r.id
+            WHERE (r.base_topic=? OR r.id IN ({placeholders}))
+            AND (e.created_at>=? OR r.id IN ({placeholders})) AND e.event_type IN (
                 'SimulatedFillCreated', 'ExecutionRejectedWithQuote',
                 'ExecutionRejectedWithoutQuote', 'PredictionQuoteAnchored'
-            ) ORDER BY round_id, sequence
-        """, tuple(archived)) as cur:
-            async for event_id, round_id, event_type, raw, created_at in cur:
-                if event_id in archived[round_id]:
-                    continue
+            ) ORDER BY e.round_id, e.sequence
+        """, (topic, *selected, earliest_day, *selected)) as cur:
+            async for event_id, round_id, event_type, raw, created_at, base_topic in cur:
                 try:
-                    if utc_time(created_at) > cutoff:
+                    available_at = utc_time(created_at)
+                    if available_at > cutoff:
                         continue
-                    event = json.loads(raw)
-                except (AttributeError, TypeError, ValueError):
+                    event = json.loads(unpack_text(raw))
+                except (AttributeError, TypeError, ValueError, zlib.error):
                     continue
                 if not isinstance(event, dict):
                     continue
 
                 prediction_id = event.get("prediction_id")
-                if isinstance(prediction_id, str) and prediction_id:
+                if round_id in selected and isinstance(prediction_id, str) and prediction_id:
                     if event_type == "PredictionQuoteAnchored":
                         prediction_status[round_id, prediction_id] = "pending"
                     elif event_type == "ExecutionRejectedWithoutQuote":
                         prediction_status[round_id, prediction_id] = "execution_rejected"
-                ticker = event.get("ticker")
-                if not isinstance(ticker, str) or not ticker:
+                if event_type == "PredictionQuoteAnchored":
                     continue
-                if event_type == "SimulatedFillCreated":
-                    if not all(field in event for field in ("trade_id", "direction", "shares", "total_fee")):
-                        continue
-                    detail = (f"模拟成交[{event['trade_id']}] | {event['direction']} "
-                              f"{event['shares']}股 | 费用={event['total_fee']}元")
-                elif event_type.startswith("ExecutionRejected"):
-                    if not event.get("intent_id") or not event.get("blocker_code"):
-                        continue
-                    detail = f"执行拒绝[{event['intent_id']}] | 阻断={event['blocker_code']}"
-                else:
+                detail = _execution_card(event_type, event)
+                if not detail:
                     continue
-                cards[round_id].append(
-                    f"{detail} | 标的={ticker} | 记录时间={created_at} | 来源轮次={round_id}"
-                )
-    return cards, prediction_status
+                card = (available_at, event_id,
+                        f"{detail} | 记录时间={available_at} | 来源轮次={round_id}")
+                if round_id in selected:
+                    selected_cards.append(card)
+                if base_topic == topic and available_at >= recent_cutoff:
+                    kind = "fill" if event_type == "SimulatedFillCreated" else "rejection"
+                    previous = recent_by_type.get(kind)
+                    if previous is None or card[:2] > previous[:2]:
+                        recent_by_type[kind] = card
+    # Retain recent fees and refusals together when many of one type recur.
+    ordered = sorted(recent_by_type.values(), reverse=True) + sorted(selected_cards, reverse=True)
+    return list({event_id: text for _, event_id, text in ordered}.values()), prediction_status
 
 
 async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
@@ -515,7 +543,15 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
             except ArchiveForgotten:
                 continue
         selected.append(memory)
-    execution_cards, prediction_status = await _execution_feedback(source_uri, selected, cutoff)
+    execution_cards, prediction_status = (
+        await _execution_feedback(source_uri, selected, query, cutoff) if limit > 0 else ([], {})
+    )
+    heading = "【历史模拟执行回执。当前持仓与收益依据本轮账户估值及结算。】\n"
+    for card in execution_cards:
+        text = heading + card
+        if len("\n".join(lines)) + len(text) + 1 <= max_chars:
+            lines.append(text)
+            heading = ""
     predictions = {}
     for memory in selected:
         for index, prediction in enumerate(memory['predictions']):
@@ -536,13 +572,14 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
         if len('\n'.join(lines))+len(text)+1 <= max_chars:
             lines.append(text)
             rendered.add((record.get('round_id'), record.get('id')))
-    heading = "【存档后的模拟执行记录。持仓收益依据账户估值与结算。】\n"
+    round_headers = set()
     for memory in selected:
-        for card in execution_cards.get(memory["round_id"], ()):
-            text = heading + card
-            if len("\n".join(lines)) + len(text) + 1 <= max_chars:
-                lines.append(text)
-                heading = ""
+        terminal = memory.get("terminal_code")
+        text = (f"轮次={memory['round_id']} | {memory['completed_at']} | 议题={memory['topic']} | 状态={memory['status']}"
+                + (f" | 存档终态={terminal}" if terminal else ""))
+        if len("\n".join(lines)) + len(text) + 1 <= max_chars:
+            lines.append(text)
+            round_headers.add(memory['round_id'])
     from .bounded_memory import retrieve_units
     from .metabolism import record_memory_access
     units = await retrieve_units(db_path, query, cutoff, limit=max(0, limit))
@@ -556,9 +593,10 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
         if len('\n'.join(lines))+len(text)+1 <= max_chars:
             lines.append(text)
     for m in selected:
+        if m['round_id'] not in round_headers:
+            continue
         terminal = m.get("terminal_code")
-        items = [f"轮次={m['round_id']} | {m['completed_at']} | 议题={m['topic']} | 状态={m['status']}"
-                 + (f" | 存档终态={terminal}" if terminal else "")]
+        items = []
         reason = m.get("terminal_reason") or m.get("failure_reason")  # pre-repair archives used one field
         if reason and not (terminal and reason.startswith("模拟投资管线已持久化明确终态；")):
             items.append("存档结案说明 " + reason)
@@ -578,8 +616,6 @@ async def retrieve_memory(db_path, query: str, *, as_of: str | None = None,
             items.append(f"存档决策[{d.get('id')}]: {d.get('ticker')} | 存档状态={d.get('status')} | "
                          f"理由={d.get('reason') or d.get('reason_json') or '参见原始记录'}")
         items.append("原始证据ID: " + ", ".join(str(e["id"]) for e in m["evidence"]))
-        if len("\n".join(lines)) + len(items[0]) + 1 > max_chars:
-            continue
         for item in items:
             if len("\n".join(lines)) + len(item) + 1 > max_chars:
                 # Preserve complete semantic units; the header provides a stable

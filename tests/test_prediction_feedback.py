@@ -8,6 +8,7 @@ from sovereign_hall.services.prediction_feedback import (
 )
 from sovereign_hall.services.learning_engine import LearningEngine
 from sovereign_hall.services.research_memory import retrieve_memory
+from sovereign_hall.services.compressed_json import pack_text
 from sovereign_hall.services.database import DatabaseService
 from sovereign_hall.services.storage_archive import content_hash
 
@@ -156,6 +157,58 @@ async def test_research_memory_reconciles_only_execution_events_visible_at_the_c
         assert await reader.generate_research_memory_prompt(topic, as_of=after) == observed
         async with conn.execute("SELECT memory_json FROM research_memories WHERE round_id=?", (round_.id,)) as cursor:
             assert json.loads((await cursor.fetchone())[0]) == memory
+
+        # A newer episode may be published after the event was already written.
+        async with conn.execute("SELECT id FROM round_events WHERE round_id=?", (round_.id,)) as cursor:
+            event_ids = [row[0] for row in await cursor.fetchall()]
+        newer = dict(memory, event_ids=event_ids)
+        await conn.execute("INSERT INTO research_memories VALUES (?,?,?,?,?,?,?)",
+                           (round_.id, content_hash(newer), topic, "2026-11-27T01:35:00+00:00",
+                            newer["completed_at"], "completed", json.dumps(newer, ensure_ascii=False)))
+        await conn.commit()
+        archived = await reader.generate_research_memory_prompt(topic, as_of="2026-11-27T09:35:00+08:00")
+        assert archived.count("模拟成交[89]") == 1
+        assert archived.count("执行拒绝[rejected-intent]") == 1
+        assert await reader.generate_research_memory_prompt(topic, as_of=after) == observed
+    finally:
+        await db.close()
+
+
+async def test_exact_topic_reads_recent_execution_without_published_episodes(tmp_path):
+    from sovereign_hall.application.run_research_round import ResearchRoundCoordinator
+
+    db = DatabaseService(str(tmp_path / "memory.db"))
+    await db._init_db()
+    try:
+        topic = "执行回执优先"
+        coordinator = ResearchRoundCoordinator(db)
+        own = await coordinator.start(base_topic=topic, research_objective=topic)
+        other = await coordinator.start(base_topic="无关议题", research_objective="无关议题")
+        refusal = dict(ticker="600001", intent_id="lot-rejection", blocker_code="lot_size_cap_infeasible",
+                       price=12.25, quote_snapshot_id="quote-refusal", reason="一手市值1225元。" * 8)
+        packed = pack_text(json.dumps(refusal, ensure_ascii=False))
+        assert packed is not None
+        fill = dict(ticker="002415", trade_id=89, direction="buy", shares=100, total_fee=6.657, price=33.14)
+        events = [
+            (own.id, 2, "SimulatedFillCreated", json.dumps(fill | {"trade_id": 1}), "2026-11-12T09:31:00"),
+            (own.id, 3, "SimulatedFillCreated", json.dumps(fill), "2026-11-27T09:30:47.218049"),
+            (own.id, 4, "ExecutionRejectedWithQuote", packed, "2026-11-27T09:31:00"),
+            (other.id, 2, "SimulatedFillCreated", json.dumps(fill | {"trade_id": 27}), "2026-11-27T09:30:56"),
+        ]
+        conn = await db._get_connection()
+        await conn.executemany("INSERT INTO round_events(round_id,sequence,event_type,payload_json,created_at) VALUES (?,?,?,?,?)", events)
+        await conn.commit()
+
+        reader = LearningEngine(db.db_path)
+        before = await reader.generate_research_memory_prompt(topic, as_of="2026-11-27T01:30:47.218048Z")
+        assert before == ""
+        observed = await reader.generate_research_memory_prompt(topic, as_of="2026-11-27T01:31:00Z")
+        assert "模拟成交[89] | buy 100股 | 费用=6.657元 | 成交价=33.14元" in observed
+        assert "执行拒绝[lot-rejection] | 阻断=lot_size_cap_infeasible | 检查价=12.25元" in observed
+        assert "行情快照=quote-refusal" in observed and "一手市值1225元" in observed
+        assert own.id in observed and other.id not in observed
+        assert "模拟成交[1]" not in observed
+        assert await retrieve_memory(db.db_path, topic, as_of="2026-11-27T01:31:00Z", limit=0) == ""
     finally:
         await db.close()
 
