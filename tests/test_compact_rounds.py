@@ -169,6 +169,34 @@ async def test_unrelated_audit_sqlite_errors_remain_errors(archive, monkeypatch)
         await asyncio.to_thread(governor._audit_round_for_archive, 'old', deep=True, budget_seconds=5)
 
 
+async def test_pressure_reclaim_counts_only_resident_text_before_hydrating(archive, monkeypatch):
+    from sovereign_hall.services import research_memory
+    from sovereign_hall.services.storage_governor import StorageGovernor
+    worker = compactor(archive)
+    conn = await archive._get_connection()
+    await conn.execute("UPDATE committee_turns SET raw_output=? WHERE meeting_id='old'", ('长原文' * 12000,))
+    await conn.commit()
+    assert (await worker.process_round('old', evict_hot=True))['evicted_turns'] == 1
+    monkeypatch.setattr(research_memory, 'round_snapshot', lambda *args: pytest.fail('hydrated an already evicted transcript'))
+    governor = StorageGovernor(archive, archive.db_path.parent / 'knowledge')
+    reasons = governor._audit_round_for_archive('old', deep=True, budget_seconds=5)
+    assert reasons == ['archive_would_not_reclaim_primary_bytes']
+
+
+async def test_after_round_retries_a_capacity_failure_after_latest_publication(archive):
+    from sovereign_hall.services.storage_governor import StorageGovernor
+    conn = await archive._get_connection()
+    await conn.execute("UPDATE research_rounds SET completed_at='2020-01-02' WHERE id='kept'")
+    await conn.execute('''INSERT INTO storage_jobs(kind,record_id,policy_version,state,updated_at,error)
+        VALUES ('round','old','lossless_memory_v1:archive','failed','2020-01-01','Archive capacity exceeded; hot evidence retained')''')
+    await conn.commit()
+    governor = StorageGovernor(archive, archive.db_path.parent / 'knowledge')
+    report = await governor.after_round()
+    assert report['learning']['admitted'] and report['recovered_publication'] == 'old'
+    assert await scalar(archive, "SELECT count(*) FROM storage_jobs WHERE state='completed' AND policy_version='lossless_memory_v1:archive'") == 2
+    assert 'recovered_publication' not in await governor.after_round()
+
+
 async def test_failed_eviction_is_atomic_and_retry_does_not_skip_existing_memory(archive):
     conn = await archive._get_connection()
     await conn.execute("CREATE TRIGGER reject_clear BEFORE UPDATE ON committee_turns BEGIN SELECT RAISE(ABORT,'injected'); END")

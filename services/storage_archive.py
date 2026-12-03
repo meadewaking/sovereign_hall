@@ -136,11 +136,21 @@ def _refs_counted(meta, rowid):
     return rowid > int(meta['refs_boundary']) or rowid <= int(meta.get('refs_cursor', 0))
 
 
-def _load_blob(conn, digest):
-    record = conn.execute('SELECT payload FROM archive_blobs WHERE digest=?', (digest,)).fetchone()
+def _load_blob(conn, digest, dictionary_cache=None):
+    record = conn.execute('SELECT payload,raw_bytes FROM archive_blobs WHERE digest=?', (digest,)).fetchone()
     if record is None:
         raise RuntimeError('Missing archive blob; restore unavailable')
-    return zlib.decompress(record[0])
+    from .archive_dictionary import PREFIX, _dictionary, decode
+    if record[0].startswith(PREFIX):
+        cache = {} if dictionary_cache is None else dictionary_cache
+        if 'dictionary' not in cache:
+            cache['dictionary'] = _dictionary(conn)
+        raw = decode(record[0], record[1], cache['dictionary'])
+    else:
+        raw = zlib.decompress(record[0])
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise RuntimeError('Archive blob checksum mismatch; restore refused')
+    return raw
 
 
 def _record_digests(conn, root, fmt):
@@ -340,14 +350,9 @@ class ArchiveStore:
             descriptor = _decode(json.loads(zlib.decompress(row[0])))
             if descriptor != {'root': cas[0], 'format': cas[1]}:
                 raise RuntimeError('Archive checksum mismatch; restore refused')
+            dictionary_cache = {}
             def load(digest):
-                record = conn.execute('SELECT payload FROM archive_blobs WHERE digest=?', (digest,)).fetchone()
-                if record is None:
-                    raise RuntimeError('Missing archive blob; restore unavailable')
-                data = zlib.decompress(record[0])
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise RuntimeError('Archive blob checksum mismatch; restore refused')
-                return _decode(json.loads(data))
+                return _decode(json.loads(_load_blob(conn, digest, dictionary_cache)))
             value = load(cas[0])
             if cas[1] == 2:
                 def expand(manifest):

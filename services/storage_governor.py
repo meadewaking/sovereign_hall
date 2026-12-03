@@ -852,6 +852,12 @@ class StorageGovernor:
                 report['archive_batch_sharing'] = sharing
                 if sharing['converted']:
                     usage = await asyncio.to_thread(archive.usage)
+                if usage['ratio'] >= stop and not sharing['can_continue']:
+                    from .archive_dictionary import recompress_archive
+                    packed = await storage_worker(recompress_archive, archive)
+                    report['archive_dictionary'] = packed
+                    if packed['converted']:
+                        usage = await asyncio.to_thread(archive.usage)
             if usage['ratio']>=stop:
                 # The archive has its own fixed budget; moving more raw text
                 # into it would only fail. Hot-side metabolism must free room.
@@ -861,16 +867,25 @@ class StorageGovernor:
                 report['payloads']=await storage_worker(pack_payloads,self.db_path,archive,
                     limit=max(1,int(self.db_config.get('cold_payload_batch_rows',400))),budget_seconds=4)
             if not report['payloads']['can_continue']:
-                report['payload_layout']=await storage_worker(repack_payload_table,self.db_path)
+                # A full cold store cannot absorb hot payloads. The existing
+                # index rebalancer is lossless in observe mode too. Reserve
+                # space for its largest supported index, WAL and current duty.
+                reserve = 3 * 128 * MIB + 16 * MIB
+                remaining = (int(self.db_config.get('max_bundle_size_bytes', 2 * 1024**3))
+                             - database_bundle_size(self.db_path))
+                reindex = (self._metabolism_hold and report['payloads'].get('status') == 'archive_full'
+                           and remaining >= reserve)
+                report['payload_layout']=await storage_worker(repack_payload_table,self.db_path,reindex=reindex)
         report['progressed']=(report['research_event_packing']['events_packed']>0
+            or report.get('archive_dictionary', {}).get('converted', 0)>0
             or report.get('archive_batch_sharing', {}).get('converted', 0)>0
             or report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
             or report.get('payloads',{}).get('turns_packed',0)>0
             or report.get('payloads',{}).get('diagnostics_packed',0)>0
             or report.get('payload_layout',{}).get('rows_repacked',0)>0
-            or report.get('payload_layout',{}).get('status')=='repacked')
+            or report.get('payload_layout',{}).get('status') in ('repacked', 'reindexed'))
         report['can_continue']=any(report.get(name,{}).get('can_continue',False)
-                                    for name in ('research_event_packing','archive_batch_sharing','lineage','payloads','payload_layout'))
+                                    for name in ('research_event_packing','archive_batch_sharing','archive_dictionary','lineage','payloads','payload_layout'))
         return report
 
     async def snapshot(
@@ -1190,10 +1205,10 @@ class StorageGovernor:
                     if (not report.get('payloads', {}).get('can_continue')
                             and not (packing.get('can_continue') or packing.get('events_packed'))
                             and report['lineage']['status'] in ('complete', 'not_applicable')):
-                        sharing = report.get('archive_batch_sharing', {})
-                        if report.get('payloads', {}).get('status') == 'archive_full' and sharing.get('can_continue'):
-                            # Both historical copies compete for the same cold
-                            # pages. Reclaim before scanning or copying a round.
+                        if report.get('payloads', {}).get('status') == 'archive_full':
+                            # Current episodes and new outcome versions need this
+                            # reserve too. The bulk watermark applies to both
+                            # ways of relocating historical transcripts.
                             report['research'] = {'status': 'deferred_cold_capacity'}
                         else:
                             report['research'] = await self._archive_closed_round()
@@ -1218,12 +1233,14 @@ class StorageGovernor:
                           or report.get('research', {}).get('evicted_turns', 0) > 0
                           or report.get('cache', {}).get('reclaimed_bytes', 0) > 0)
             progressed |= (report.get('lineage',{}).get('copied_rows',0)>0
+                           or report.get('archive_dictionary', {}).get('converted', 0)>0
                            or report.get('archive_batch_sharing', {}).get('converted', 0)>0
                            or report.get('lineage',{}).get('verified_rows',0)>0
                            or report.get('research_event_packing', {}).get('events_packed', 0)>0
                            or report.get('payloads',{}).get('turns_packed',0)>0
                            or report.get('payloads',{}).get('diagnostics_packed',0)>0
-                           or report.get('payload_layout',{}).get('rows_repacked',0)>0)
+                           or report.get('payload_layout',{}).get('rows_repacked',0)>0
+                           or report.get('payload_layout',{}).get('status')=='reindexed')
             report['progressed'] = progressed
             can_continue = (report.get('wiki', {}).get('scan_complete') is False
                             or (report.get('wiki_sources', {}).get('scan_complete') is False
@@ -1233,7 +1250,7 @@ class StorageGovernor:
                             or report.get('memory', {}).get('can_continue', False)
                             or report.get('archive_format', {}).get('can_continue', False))
             can_continue |= any(report.get(name, {}).get('can_continue', False)
-                                for name in ('research_event_packing', 'archive_batch_sharing', 'lineage', 'payloads', 'payload_layout'))
+                                 for name in ('research_event_packing', 'archive_batch_sharing', 'archive_dictionary', 'lineage', 'payloads', 'payload_layout'))
             report['can_continue'] = can_continue
             if report.get('error') or (not progressed and not can_continue):
                 retry_seconds = 30 if report.get('error') else 3600
@@ -1270,9 +1287,15 @@ class StorageGovernor:
             if reasons or count > limit:
                 return reasons or ['oversized_lineage']
             if deep:
+                # Only resident text can release primary pages. A round snapshot
+                # hydrates prior evictions for faithful evidence reconstruction.
+                hot_count, hot_bytes = check.execute('''SELECT count(*),
+                    coalesce(sum(length(CAST(raw_output AS BLOB))),0) FROM committee_turns
+                    WHERE meeting_id IN (SELECT id FROM committee_meetings WHERE round_id=?)
+                    AND length(raw_output)>0''', (round_id,)).fetchone()
+                if hot_bytes <= 1024 * hot_count + 4096:
+                    return ['archive_would_not_reclaim_primary_bytes']
                 snapshot = round_snapshot(check, round_id)
-                hot = [turn for turn in snapshot['committee_turns'] if turn.get('raw_output')]
-                hot_bytes = sum(len(turn['raw_output'].encode()) for turn in hot)
                 from .bounded_memory import byte_cost, episode_stub
                 memory = build_memory(snapshot)
                 stub = episode_stub(memory, {'archive_path': 'reserved', 'kind': 'research_memory',
@@ -1283,7 +1306,7 @@ class StorageGovernor:
                 derived_bytes += sum(byte_cost(value, layer, key, memory['topic'])
                     for layer, key, value in BoundedMemoryStore._extract_units(memory)
                     if len(json.dumps(value, ensure_ascii=False).encode()) < 7000)
-                if hot_bytes <= derived_bytes + 1024*len(hot) + 4096:
+                if hot_bytes <= derived_bytes + 1024*hot_count + 4096:
                     return ['archive_would_not_reclaim_primary_bytes']
             return []
         except sqlite3.OperationalError as exc:
@@ -1399,6 +1422,28 @@ class StorageGovernor:
         from .storage_archive import ArchiveStore
         feedback_archive = ArchiveStore(self.db_path.parent/'storage_archives'/'research.sqlite3',
             int(self.db_config.get('archive_max_bytes', 1024**3)))
+        # A failed first publication otherwise ages out when the next round
+        # closes. Spend at most one retry per close, after the current episode.
+        recovered = None
+        if latest:
+            cutoff = (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
+            async with conn.execute('''SELECT j.record_id FROM storage_jobs j JOIN research_rounds r ON r.id=j.record_id
+                WHERE j.kind='round' AND j.policy_version='lossless_memory_v1:archive'
+                AND j.state='failed' AND j.error='Archive capacity exceeded; hot evidence retained'
+                AND j.updated_at<? AND j.record_id!=? AND r.completed_at IS NOT NULL
+                AND r.status IN ('completed','failed') ORDER BY r.completed_at DESC,r.id DESC LIMIT 1''',
+                (cutoff, latest[0])) as cursor:
+                failed = await cursor.fetchone()
+            if failed:
+                usage = await asyncio.to_thread(feedback_archive.usage)
+                if usage['max_bytes']-usage['used_bytes'] >= 4*MIB:
+                    try:
+                        await ResearchCompactor(self.database_service,feedback_archive,self.knowledge_root).process_round(
+                            failed[0], evict_hot=False)
+                        recovered = failed[0]
+                    except Exception as exc:
+                        logger.warning('MEMORY_PUBLICATION_RETRY_DEFERRED round=%s reason=%s', failed[0], exc)
+                        await self._rollback_owned_transaction()
         async with conn.execute('''SELECT round_id,max(validated_at) FROM price_predictions
             WHERE status='validated' AND round_id IS NOT NULL AND validated_at IS NOT NULL
             GROUP BY round_id ORDER BY max(validated_at) DESC LIMIT 100''') as cur:
@@ -1441,6 +1486,8 @@ class StorageGovernor:
             report['insight_credit'] = credit
         if learning is not None:
             report['learning'] = learning.get('memory')
+        if recovered is not None:
+            report['recovered_publication'] = recovered
         report["snapshot"] = (await self.snapshot(refresh=True)).to_dict()
         return report
 

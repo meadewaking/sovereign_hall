@@ -236,7 +236,7 @@ async def test_full_archive_reclaims_before_copying_more_history(storage, monkey
     assert first['research']['status'] == 'deferred_cold_capacity' and first['can_continue'] and not copied
     sharing.update(scanned=0, converted=0, can_continue=False)
     await governor.archive_history(snap)
-    assert copied == [True]
+    assert not copied  # the bulk reserve also protects the next current episode
 
 
 async def test_budget_exhaustion_preserves_online_scan_and_never_enters_offline_backoff(storage, monkeypatch):
