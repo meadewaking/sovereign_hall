@@ -1353,7 +1353,8 @@ class WikiKnowledgeBase:
             llm_client=llm_client,
             embedding_enabled=self.embedding_enabled,
         )
-        self._refresh_documents()
+        from .storage_worker import storage_worker
+        await storage_worker(self._refresh_documents)
         self._initialized = True
 
     async def add_document(self, doc: Document | Dict[str, Any], embedding: List[float] = None, llm_client: Any = None) -> bool:

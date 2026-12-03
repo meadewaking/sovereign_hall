@@ -6388,10 +6388,6 @@ async def _main(resources):
         max_documents=vector_config.get("max_documents"),
     )
     resources.push_async_callback(vector_db.close)
-    await vector_db.initialize()
-    print(f"   ✅ Vector DB 已初始化 (当前: {len(vector_db.documents)} 条)")
-
-    print("✅ 自检完成\n")
 
     db_path = project_root / "data" / "sovereign_hall.db"
 
@@ -6543,8 +6539,6 @@ async def _main(resources):
         token_stats=getattr(research_llm, "token_stats", None),
         budget_ok=lambda: not daily_budget.exceeded(llm.get_stats().get("total_tokens", 0)),
     )
-    initial_storage = await storage_governor.initialize()
-    logger.info("Storage governor initialized: %s", initial_storage.to_dict())
     market_data = get_market_data()
     resources.push_async_callback(market_data.close)
 
@@ -6588,6 +6582,14 @@ async def _main(resources):
                 (json.dumps({"evaluation_status": "data_blocked", "reason": str(evaluation_error)}), datetime.now().isoformat()))
     committee_store = CommitteeMeetingStore(db_service)
     print(f"   ✅ 投资模拟已初始化 (初始资金: {simulation.initial_capital}元)")
+
+    # Loading a large vault can span multiple position reviews. The sole
+    # portfolio owner services the book until the research view is ready.
+    await portfolio_maintenance.during(vector_db.initialize(), context="startup_knowledge")
+    print(f"   ✅ Vector DB 已初始化 (当前: {len(vector_db.documents)} 条)")
+    initial_storage = await storage_governor.initialize()
+    logger.info("Storage governor initialized: %s", initial_storage.to_dict())
+    print("✅ 自检完成\n")
 
     query_gen = SearchQueryGenerator(llm)
 
