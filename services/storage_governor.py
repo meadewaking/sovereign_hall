@@ -858,6 +858,12 @@ class StorageGovernor:
                     report['archive_dictionary'] = packed
                     if packed['converted']:
                         usage = await asyncio.to_thread(archive.usage)
+                    if usage['ratio'] >= stop and not packed['can_continue']:
+                        from .archive_frames import pack_archive_frames
+                        frames = await storage_worker(pack_archive_frames, archive)
+                        report['archive_frames'] = frames
+                        if frames['converted']:
+                            usage = await asyncio.to_thread(archive.usage)
             if usage['ratio']>=stop:
                 # The archive has its own fixed budget; moving more raw text
                 # into it would only fail. Hot-side metabolism must free room.
@@ -866,7 +872,7 @@ class StorageGovernor:
             else:
                 report['payloads']=await storage_worker(pack_payloads,self.db_path,archive,
                     limit=max(1,int(self.db_config.get('cold_payload_batch_rows',400))),budget_seconds=4)
-            if not report['payloads']['can_continue']:
+            if not report['payloads']['can_continue'] and not report.get('archive_frames', {}).get('can_continue'):
                 # A full cold store cannot absorb hot payloads. The existing
                 # index rebalancer is lossless in observe mode too. Reserve
                 # space for its largest supported index, WAL and current duty.
@@ -877,6 +883,7 @@ class StorageGovernor:
                            and remaining >= reserve)
                 report['payload_layout']=await storage_worker(repack_payload_table,self.db_path,reindex=reindex)
         report['progressed']=(report['research_event_packing']['events_packed']>0
+            or report.get('archive_frames', {}).get('converted', 0)>0
             or report.get('archive_dictionary', {}).get('converted', 0)>0
             or report.get('archive_batch_sharing', {}).get('converted', 0)>0
             or report['lineage']['copied_rows']>0 or report['lineage']['verified_rows']>0
@@ -885,7 +892,7 @@ class StorageGovernor:
             or report.get('payload_layout',{}).get('rows_repacked',0)>0
             or report.get('payload_layout',{}).get('status') in ('repacked', 'reindexed'))
         report['can_continue']=any(report.get(name,{}).get('can_continue',False)
-                                    for name in ('research_event_packing','archive_batch_sharing','archive_dictionary','lineage','payloads','payload_layout'))
+                                    for name in ('research_event_packing','archive_batch_sharing','archive_dictionary','archive_frames','lineage','payloads','payload_layout'))
         return report
 
     async def snapshot(
@@ -1233,6 +1240,7 @@ class StorageGovernor:
                           or report.get('research', {}).get('evicted_turns', 0) > 0
                           or report.get('cache', {}).get('reclaimed_bytes', 0) > 0)
             progressed |= (report.get('lineage',{}).get('copied_rows',0)>0
+                           or report.get('archive_frames', {}).get('converted', 0)>0
                            or report.get('archive_dictionary', {}).get('converted', 0)>0
                            or report.get('archive_batch_sharing', {}).get('converted', 0)>0
                            or report.get('lineage',{}).get('verified_rows',0)>0
@@ -1250,7 +1258,7 @@ class StorageGovernor:
                             or report.get('memory', {}).get('can_continue', False)
                             or report.get('archive_format', {}).get('can_continue', False))
             can_continue |= any(report.get(name, {}).get('can_continue', False)
-                                 for name in ('research_event_packing', 'archive_batch_sharing', 'archive_dictionary', 'lineage', 'payloads', 'payload_layout'))
+                                 for name in ('research_event_packing', 'archive_batch_sharing', 'archive_dictionary', 'archive_frames', 'lineage', 'payloads', 'payload_layout'))
             report['can_continue'] = can_continue
             if report.get('error') or (not progressed and not can_continue):
                 retry_seconds = 30 if report.get('error') else 3600

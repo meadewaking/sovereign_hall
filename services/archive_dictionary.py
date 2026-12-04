@@ -39,9 +39,10 @@ def _initialize(conn, last):
     # This is an encoding parameter, never an additional research input.
     stride = max(1, last // 64)
     pieces = []
+    from .archive_frames import PREFIX as FRAME_PREFIX
     for start in range(1, last + 1, stride):
         row = conn.execute('''SELECT payload FROM archive_blobs WHERE rowid>=? AND raw_bytes BETWEEN 512 AND 65536
-            AND rowid<? ORDER BY rowid LIMIT 1''', (start, start+stride)).fetchone()
+            AND rowid<? AND substr(payload,1,4)<>? ORDER BY rowid LIMIT 1''', (start, start+stride, FRAME_PREFIX)).fetchone()
         if row:
             pieces.append(zlib.decompress(row[0])[-512:])
     sample = b''.join(pieces)[-32768:]
@@ -54,6 +55,7 @@ def _initialize(conn, last):
 
 
 def _rewrite(conn, start, dictionary):
+    from .archive_frames import PREFIX as FRAME_PREFIX
     # Fetch only bounded blobs. The cursor can also pass oversized originals.
     keys = conn.execute('SELECT rowid FROM archive_blobs WHERE rowid>? ORDER BY rowid LIMIT 128', (start,)).fetchall()
     if not keys:
@@ -63,7 +65,7 @@ def _rewrite(conn, start, dictionary):
     saved = 0
     for rowid, digest, payload, size in conn.execute('''SELECT rowid,digest,payload,raw_bytes FROM archive_blobs
             WHERE rowid>? AND rowid<=? AND raw_bytes BETWEEN 1 AND ? AND length(payload)>=96''', (start, end, _MAX_RAW)):
-        if payload.startswith(PREFIX):
+        if payload.startswith((PREFIX, FRAME_PREFIX)):
             continue
         raw = zlib.decompress(payload)
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:

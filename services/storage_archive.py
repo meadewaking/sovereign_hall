@@ -141,8 +141,11 @@ def _load_blob(conn, digest, dictionary_cache=None):
     if record is None:
         raise RuntimeError('Missing archive blob; restore unavailable')
     from .archive_dictionary import PREFIX, _dictionary, decode
-    if record[0].startswith(PREFIX):
-        cache = {} if dictionary_cache is None else dictionary_cache
+    from .archive_frames import PREFIX as FRAME_PREFIX, read_member
+    cache = {} if dictionary_cache is None else dictionary_cache
+    if record[0].startswith(FRAME_PREFIX):
+        raw = read_member(conn, record[0], record[1], cache)
+    elif record[0].startswith(PREFIX):
         if 'dictionary' not in cache:
             cache['dictionary'] = _dictionary(conn)
         raw = decode(record[0], record[1], cache['dictionary'])
@@ -419,6 +422,7 @@ class ArchiveStore:
             return []
         conn = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
         try:
+            conn.execute('BEGIN')
             if len(query) >= 3 and '%' not in query and '_' not in query:
                 phrase = '"' + query.replace('"', '""') + '"'
                 return conn.execute(
@@ -446,6 +450,7 @@ class ArchiveStore:
             return []
         conn = sqlite3.connect(self.path.as_uri()+'?mode=ro', uri=True)
         try:
+            conn.execute('BEGIN')
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_index'").fetchone():
                 return []
             matches = conn.execute('''SELECT i.record_key,i.revision FROM memory_index i
@@ -766,6 +771,8 @@ class ArchiveStore:
                 return found
             conn = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
         try:
+            if own:
+                conn.execute('BEGIN')
             if not _has_table(conn, 'cas_records'):
                 return found
             marks = ','.join('?' for _ in kinds)
